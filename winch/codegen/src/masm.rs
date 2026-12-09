@@ -262,6 +262,16 @@ impl Scratch {
     }
 }
 
+/// Floating-point binary ALU operation kinds that can fold a memory operand
+/// on ISAs supporting reg-mem FP instructions (e.g. x86-64 SSE).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum FloatBinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
 /// Integer binary ALU operation kinds that can fold a memory operand on ISAs
 /// supporting reg-mem ALU instructions (e.g. x86-64).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1527,6 +1537,17 @@ pub(crate) trait MacroAssembler {
     fn int_binop_mem(
         &mut self,
         _op: IntBinOp,
+        _dst: WritableReg,
+        _src: Self::Address,
+        _size: OperandSize,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Emit `dst = dst <op> *src` using a trusted memory operand, if supported.
+    fn float_binop_mem(
+        &mut self,
+        _op: FloatBinOp,
         _dst: WritableReg,
         _src: Self::Address,
         _size: OperandSize,

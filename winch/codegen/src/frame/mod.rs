@@ -104,9 +104,9 @@ pub(crate) struct Frame<P: CodeGenPhase> {
     /// Number of WebAssembly parameter locals (at indices `0..num_wasm_params`).
     num_wasm_params: u32,
 
-    /// Hot `i32`/`i64` WebAssembly locals pinned to dedicated GPRs for the
-    /// duration of this function (saved/reloaded around calls).
-    pinned_locals: SmallVec<[(u32, Reg, WasmValType); 4]>,
+    /// Hot `i32`/`i64`/`f32`/`f64` WebAssembly locals pinned to dedicated
+    /// registers for the duration of this function (saved/reloaded around calls).
+    pinned_locals: SmallVec<[(u32, Reg, WasmValType); 8]>,
 
     /// Optional dedicated GPR caching linear memory 0's base pointer
     /// (loaded in prologue and reloaded after calls).
@@ -198,8 +198,8 @@ impl Frame<Prologue> {
         self.num_wasm_params
     }
 
-    /// Set the hot locals pinned to dedicated GPRs.
-    pub fn set_pinned_locals(&mut self, pinned: SmallVec<[(u32, Reg, WasmValType); 4]>) {
+    /// Set the hot locals pinned to dedicated registers.
+    pub fn set_pinned_locals(&mut self, pinned: SmallVec<[(u32, Reg, WasmValType); 8]>) {
         self.pinned_locals = pinned;
     }
 

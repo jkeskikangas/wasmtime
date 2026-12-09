@@ -11,7 +11,8 @@ use crate::codegen::{
     control_index,
 };
 use crate::masm::{
-    AtomicWaitKind, DivKind, Extend, ExtractLaneKind, FloatCmpKind, IntBinOp, IntCmpKind, LoadKind,
+    AtomicWaitKind, DivKind, Extend, ExtractLaneKind, FloatBinOp, FloatCmpKind, IntBinOp,
+    IntCmpKind, LoadKind,
     MacroAssembler, MulWideKind, OperandSize, RegImm, RemKind, ReplaceLaneKind, RmwOp,
     RoundingMode, SPOffset, ShiftKind, Signed, SplatKind, SplatLoadKind, StoreKind, TruncKind,
     V128AbsKind, V128AddKind, V128ConvertKind, V128ExtAddKind, V128ExtMulKind, V128ExtendKind,
@@ -601,10 +602,12 @@ where
     }
 
     fn visit_f32_add(&mut self) -> Self::Output {
-        self.context.binop(
+        self.context.float_binop_mem(
             self.masm,
+            FloatBinOp::Add,
             OperandSize::S32,
-            &mut |masm: &mut M, dst, src, size| {
+            true,
+            |masm, dst, src, size| {
                 masm.float_add(writable!(dst), dst, src, size)?;
                 masm.maybe_canonicalize_nan(writable!(dst), size)?;
                 Ok(TypedReg::f32(dst))
@@ -613,10 +616,12 @@ where
     }
 
     fn visit_f64_add(&mut self) -> Self::Output {
-        self.context.binop(
+        self.context.float_binop_mem(
             self.masm,
+            FloatBinOp::Add,
             OperandSize::S64,
-            &mut |masm: &mut M, dst, src, size| {
+            true,
+            |masm, dst, src, size| {
                 masm.float_add(writable!(dst), dst, src, size)?;
                 masm.maybe_canonicalize_nan(writable!(dst), size)?;
                 Ok(TypedReg::f64(dst))
@@ -625,10 +630,12 @@ where
     }
 
     fn visit_f32_sub(&mut self) -> Self::Output {
-        self.context.binop(
+        self.context.float_binop_mem(
             self.masm,
+            FloatBinOp::Sub,
             OperandSize::S32,
-            &mut |masm: &mut M, dst, src, size| {
+            false,
+            |masm, dst, src, size| {
                 masm.float_sub(writable!(dst), dst, src, size)?;
                 masm.maybe_canonicalize_nan(writable!(dst), size)?;
                 Ok(TypedReg::f32(dst))
@@ -637,10 +644,12 @@ where
     }
 
     fn visit_f64_sub(&mut self) -> Self::Output {
-        self.context.binop(
+        self.context.float_binop_mem(
             self.masm,
+            FloatBinOp::Sub,
             OperandSize::S64,
-            &mut |masm: &mut M, dst, src, size| {
+            false,
+            |masm, dst, src, size| {
                 masm.float_sub(writable!(dst), dst, src, size)?;
                 masm.maybe_canonicalize_nan(writable!(dst), size)?;
                 Ok(TypedReg::f64(dst))
@@ -649,10 +658,12 @@ where
     }
 
     fn visit_f32_mul(&mut self) -> Self::Output {
-        self.context.binop(
+        self.context.float_binop_mem(
             self.masm,
+            FloatBinOp::Mul,
             OperandSize::S32,
-            &mut |masm: &mut M, dst, src, size| {
+            true,
+            |masm, dst, src, size| {
                 masm.float_mul(writable!(dst), dst, src, size)?;
                 masm.maybe_canonicalize_nan(writable!(dst), size)?;
                 Ok(TypedReg::f32(dst))
@@ -661,10 +672,12 @@ where
     }
 
     fn visit_f64_mul(&mut self) -> Self::Output {
-        self.context.binop(
+        self.context.float_binop_mem(
             self.masm,
+            FloatBinOp::Mul,
             OperandSize::S64,
-            &mut |masm: &mut M, dst, src, size| {
+            true,
+            |masm, dst, src, size| {
                 masm.float_mul(writable!(dst), dst, src, size)?;
                 masm.maybe_canonicalize_nan(writable!(dst), size)?;
                 Ok(TypedReg::f64(dst))
@@ -673,10 +686,12 @@ where
     }
 
     fn visit_f32_div(&mut self) -> Self::Output {
-        self.context.binop(
+        self.context.float_binop_mem(
             self.masm,
+            FloatBinOp::Div,
             OperandSize::S32,
-            &mut |masm: &mut M, dst, src, size| {
+            false,
+            |masm, dst, src, size| {
                 masm.float_div(writable!(dst), dst, src, size)?;
                 masm.maybe_canonicalize_nan(writable!(dst), size)?;
                 Ok(TypedReg::f32(dst))
@@ -685,10 +700,12 @@ where
     }
 
     fn visit_f64_div(&mut self) -> Self::Output {
-        self.context.binop(
+        self.context.float_binop_mem(
             self.masm,
+            FloatBinOp::Div,
             OperandSize::S64,
-            &mut |masm: &mut M, dst, src, size| {
+            false,
+            |masm, dst, src, size| {
                 masm.float_div(writable!(dst), dst, src, size)?;
                 masm.maybe_canonicalize_nan(writable!(dst), size)?;
                 Ok(TypedReg::f64(dst))

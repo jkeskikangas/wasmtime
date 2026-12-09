@@ -1690,12 +1690,46 @@ impl Assembler {
         self.emit(Inst::External { inst });
     }
 
+    pub fn xmm_add_mr(
+        &mut self,
+        src: &Address,
+        dst: WritableReg,
+        size: OperandSize,
+        flags: MemFlagsData,
+    ) {
+        let mem = Self::to_synthetic_amode(src, flags);
+        let dst = pair_xmm(dst);
+        let inst = match size {
+            OperandSize::S32 => asm::inst::addss_a::new(dst, mem).into(),
+            OperandSize::S64 => asm::inst::addsd_a::new(dst, mem).into(),
+            OperandSize::S8 | OperandSize::S16 | OperandSize::S128 => unreachable!(),
+        };
+        self.emit(Inst::External { inst });
+    }
+
     /// Performs float subtraction on src and dst and places result in dst.
     pub fn xmm_sub_rr(&mut self, src: Reg, dst: WritableReg, size: OperandSize) {
         let dst = pair_xmm(dst);
         let inst = match size {
             OperandSize::S32 => asm::inst::subss_a::new(dst, src).into(),
             OperandSize::S64 => asm::inst::subsd_a::new(dst, src).into(),
+            OperandSize::S8 | OperandSize::S16 | OperandSize::S128 => unreachable!(),
+        };
+        self.emit(Inst::External { inst });
+    }
+
+    pub fn xmm_sub_mr(
+        &mut self,
+        src: &Address,
+        dst: WritableReg,
+        size: OperandSize,
+        flags: MemFlagsData,
+    ) {
+        let mem = Self::to_synthetic_amode(src, flags);
+        let dst = pair_xmm(dst);
+        let inst = match size {
+            OperandSize::S32 => asm::inst::subss_a::new(dst, mem).into(),
+            OperandSize::S64 => asm::inst::subsd_a::new(dst, mem).into(),
             OperandSize::S8 | OperandSize::S16 | OperandSize::S128 => unreachable!(),
         };
         self.emit(Inst::External { inst });
@@ -1713,12 +1747,46 @@ impl Assembler {
         self.emit(Inst::External { inst });
     }
 
+    pub fn xmm_mul_mr(
+        &mut self,
+        src: &Address,
+        dst: WritableReg,
+        size: OperandSize,
+        flags: MemFlagsData,
+    ) {
+        let mem = Self::to_synthetic_amode(src, flags);
+        let dst = pair_xmm(dst);
+        let inst = match size {
+            OperandSize::S32 => asm::inst::mulss_a::new(dst, mem).into(),
+            OperandSize::S64 => asm::inst::mulsd_a::new(dst, mem).into(),
+            OperandSize::S8 | OperandSize::S16 | OperandSize::S128 => unreachable!(),
+        };
+        self.emit(Inst::External { inst });
+    }
+
     /// Performs float division on src and dst and places result in dst.
     pub fn xmm_div_rr(&mut self, src: Reg, dst: WritableReg, size: OperandSize) {
         let dst = pair_xmm(dst);
         let inst = match size {
             OperandSize::S32 => asm::inst::divss_a::new(dst, src).into(),
             OperandSize::S64 => asm::inst::divsd_a::new(dst, src).into(),
+            OperandSize::S8 | OperandSize::S16 | OperandSize::S128 => unreachable!(),
+        };
+        self.emit(Inst::External { inst });
+    }
+
+    pub fn xmm_div_mr(
+        &mut self,
+        src: &Address,
+        dst: WritableReg,
+        size: OperandSize,
+        flags: MemFlagsData,
+    ) {
+        let mem = Self::to_synthetic_amode(src, flags);
+        let dst = pair_xmm(dst);
+        let inst = match size {
+            OperandSize::S32 => asm::inst::divss_a::new(dst, mem).into(),
+            OperandSize::S64 => asm::inst::divsd_a::new(dst, mem).into(),
             OperandSize::S8 | OperandSize::S16 | OperandSize::S128 => unreachable!(),
         };
         self.emit(Inst::External { inst });

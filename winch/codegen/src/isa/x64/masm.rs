@@ -7,8 +7,8 @@ use super::{
 };
 use crate::codegen::TailCallPlan;
 use crate::masm::{
-    DivKind, Extend, ExtendKind, ExtractLaneKind, FloatCmpKind, FloatScratch, Imm as I, IntBinOp,
-    IntCmpKind, IntScratch, LaneSelector, LoadKind, MacroAssembler as Masm, MulWideKind,
+    DivKind, Extend, ExtendKind, ExtractLaneKind, FloatBinOp, FloatCmpKind, FloatScratch, Imm as I,
+    IntBinOp, IntCmpKind, IntScratch, LaneSelector, LoadKind, MacroAssembler as Masm, MulWideKind,
     OperandSize, RegImm, RemKind, ReplaceLaneKind, RmwOp, RoundingMode, Scratch, ScratchType,
     ShiftKind, SplatKind, StoreKind, TRUSTED_FLAGS, TrapCode, TruncKind, UNTRUSTED_FLAGS,
     V128AbsKind, V128AddKind, V128ConvertKind, V128ExtAddKind, V128ExtMulKind, V128ExtendKind,
@@ -1171,6 +1171,22 @@ impl Masm for MacroAssembler {
             IntBinOp::And => self.asm.and_mr(&src, dst, size, TRUSTED_FLAGS),
             IntBinOp::Or => self.asm.or_mr(&src, dst, size, TRUSTED_FLAGS),
             IntBinOp::Xor => self.asm.xor_mr(&src, dst, size, TRUSTED_FLAGS),
+        }
+        Ok(true)
+    }
+
+    fn float_binop_mem(
+        &mut self,
+        op: FloatBinOp,
+        dst: WritableReg,
+        src: Self::Address,
+        size: OperandSize,
+    ) -> Result<bool> {
+        match op {
+            FloatBinOp::Add => self.asm.xmm_add_mr(&src, dst, size, TRUSTED_FLAGS),
+            FloatBinOp::Sub => self.asm.xmm_sub_mr(&src, dst, size, TRUSTED_FLAGS),
+            FloatBinOp::Mul => self.asm.xmm_mul_mr(&src, dst, size, TRUSTED_FLAGS),
+            FloatBinOp::Div => self.asm.xmm_div_mr(&src, dst, size, TRUSTED_FLAGS),
         }
         Ok(true)
     }
@@ -3790,6 +3806,10 @@ impl MacroAssembler {
             }
             I::I32(v) => Ok(self.asm.mov_ir(*v as u64, dst, size)),
             I::I64(v) => Ok(self.asm.mov_ir(*v, dst, size)),
+            I::F32(0) | I::F64(0) => {
+                self.asm.xmm_xor_rr(dst.to_reg(), dst, OperandSize::S32);
+                Ok(())
+            }
             I::F32(_) => Ok(self.asm.load_fp_const(dst, &constant.to_bytes(), size)),
             I::F64(_) => Ok(self.asm.load_fp_const(dst, &constant.to_bytes(), size)),
             I::V128(_) => Ok(self.asm.load_fp_const(dst, &constant.to_bytes(), size)),

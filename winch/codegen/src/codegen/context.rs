@@ -10,8 +10,8 @@ use crate::{
     frame::Frame,
     isa::reg::RegClass,
     masm::{
-        ExtractLaneKind, Imm, IntBinOp, IntCmpKind, IntScratch, MacroAssembler, MemMoveDirection,
-        OperandSize, RegImm, ReplaceLaneKind, SPOffset, ShiftKind, StackSlot,
+        ExtractLaneKind, FloatBinOp, Imm, IntBinOp, IntCmpKind, IntScratch, MacroAssembler,
+        MemMoveDirection, OperandSize, RegImm, ReplaceLaneKind, SPOffset, ShiftKind, StackSlot,
     },
     reg::{Reg, WritableReg, writable},
     regalloc::RegAlloc,
@@ -442,6 +442,83 @@ impl<'a> CodeGenContext<'a, Emission> {
         };
         self.stack.push(dst.into());
 
+        Ok(())
+    }
+
+    /// Prepares arguments for emitting an f32/f64 binary operation (`add`,
+    /// `sub`, `mul`, `div`), folding pinned XMM locals and stack `Val::Local`
+    /// memory operands directly into the instruction.
+    pub fn float_binop_mem<F, M>(
+        &mut self,
+        masm: &mut M,
+        op: FloatBinOp,
+        size: OperandSize,
+        commutative: bool,
+        mut emit: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&mut M, Reg, Reg, OperandSize) -> Result<TypedReg>,
+        M: MacroAssembler,
+    {
+        if let Some(Val::Local(local)) = self.stack.peek().copied() {
+            if let Some(pinned) = self.frame.pinned_reg(local.index) {
+                self.stack.pop();
+                let lhs = self.pop_to_reg(masm, None)?;
+                let dst = emit(masm, lhs.reg, pinned, size)?;
+                self.stack.push(dst.into());
+                return Ok(());
+            }
+            if masm.supports_mem_operands() {
+                self.stack.pop();
+                let lhs = self.pop_to_reg(masm, None)?;
+                let slot = self.frame.get_wasm_local(local.index);
+                let addr = masm.local_address(slot)?;
+                if masm.float_binop_mem(op, writable!(lhs.reg), addr, size)? {
+                    masm.maybe_canonicalize_nan(writable!(lhs.reg), size)?;
+                    self.stack.push(lhs.into());
+                    return Ok(());
+                }
+                let rhs = self.reg_for_type(local.ty, masm)?;
+                masm.load(addr, writable!(rhs), size)?;
+                let dst = emit(masm, lhs.reg, rhs, size)?;
+                self.free_reg(rhs);
+                self.stack.push(dst.into());
+                return Ok(());
+            }
+        }
+
+        let rhs = self.pop_to_reg(masm, None)?;
+        if commutative {
+            if let Some(Val::Local(local)) = self.stack.peek().copied() {
+                if let Some(pinned) = self.frame.pinned_reg(local.index) {
+                    self.stack.pop();
+                    let dst = emit(masm, rhs.reg, pinned, size)?;
+                    self.stack.push(dst.into());
+                    return Ok(());
+                }
+                if masm.supports_mem_operands() {
+                    self.stack.pop();
+                    let slot = self.frame.get_wasm_local(local.index);
+                    let addr = masm.local_address(slot)?;
+                    if masm.float_binop_mem(op, writable!(rhs.reg), addr, size)? {
+                        masm.maybe_canonicalize_nan(writable!(rhs.reg), size)?;
+                        self.stack.push(rhs.into());
+                        return Ok(());
+                    }
+                    let lhs = self.reg_for_type(local.ty, masm)?;
+                    masm.load(addr, writable!(lhs), size)?;
+                    let dst = emit(masm, lhs, rhs.reg, size)?;
+                    self.free_reg(rhs);
+                    self.stack.push(dst.into());
+                    return Ok(());
+                }
+            }
+        }
+
+        let lhs = self.pop_to_reg(masm, None)?;
+        let dst = emit(masm, lhs.reg, rhs.reg, size)?;
+        self.free_reg(rhs);
+        self.stack.push(dst.into());
         Ok(())
     }
 

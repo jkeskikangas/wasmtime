@@ -125,6 +125,7 @@ impl TargetIsa for X64 {
             DefinedLocals::new::<abi::X64ABI>(&type_converter, &mut body, validator)?;
         let mut frame = Frame::new::<abi::X64ABI>(&abi_sig, &defined_locals)?;
         let mut gpr = gpr_bit_set();
+        let mut fpr = fpr_bit_set();
         let (can_cache_mem0, mem0_imported) = if !env.translation.module.memories.is_empty() {
             let heap = env.resolve_heap(MemoryIndex::from_u32(0));
             let memory_tunables = MemoryTunables::new(tunables, MemoryKind::LinearMemory);
@@ -140,6 +141,7 @@ impl TargetIsa for X64 {
             &frame,
             body.clone(),
             &[regs::rbx(), regs::r12(), regs::r13(), regs::r15()],
+            &[regs::xmm11(), regs::xmm12(), regs::xmm13(), regs::xmm14()],
             can_cache_mem0,
             mem0_imported,
         );
@@ -147,11 +149,15 @@ impl TargetIsa for X64 {
             gpr.reserve(reg);
         }
         for &(_, reg, _) in &pinned {
-            gpr.reserve(reg);
+            if reg.is_int() {
+                gpr.reserve(reg);
+            } else {
+                fpr.reserve(reg);
+            }
         }
         frame.set_mem0_base_reg(mem0_base_reg);
         frame.set_pinned_locals(pinned);
-        let regalloc = RegAlloc::from(gpr, fpr_bit_set());
+        let regalloc = RegAlloc::from(gpr, fpr);
         let codegen_context = CodeGenContext::new(regalloc, stack, frame, &vmoffsets);
         let codegen = CodeGen::new(
             tunables,
@@ -202,17 +208,20 @@ impl TargetIsa for X64 {
 }
 
 /// Fast single-pass frequency scan selecting an optional `mem0` base-pointer
-/// register and up to `max_pinned` hot `i32`/`i64` Wasm locals to pin in
-/// dedicated GPRs for this function.
+/// register and hot `i32`/`i64` (GPR) and `f32`/`f64` (XMM) Wasm locals to pin
+/// in dedicated registers for this function.
 fn select_pinned_regs(
     frame: &Frame<crate::codegen::Prologue>,
     body: BinaryReader<'_>,
-    candidate_regs: &[Reg],
+    candidate_gprs: &[Reg],
+    candidate_fprs: &[Reg],
     can_cache_mem0: bool,
     mem0_imported: bool,
-) -> (Option<Reg>, SmallVec<[(u32, Reg, WasmValType); 4]>) {
+) -> (Option<Reg>, SmallVec<[(u32, Reg, WasmValType); 8]>) {
     let num_locals = frame.wasm_locals_len();
-    if candidate_regs.is_empty() || (num_locals == 0 && !can_cache_mem0) {
+    if (candidate_gprs.is_empty() && candidate_fprs.is_empty())
+        || (num_locals == 0 && !can_cache_mem0)
+    {
         return (None, SmallVec::new());
     }
 
@@ -304,14 +313,14 @@ fn select_pinned_regs(
     // - `lower_funcref` needs up to 10 GPRs (6 arg regs + rax + 3 temps) -> max 2 pinned.
     // - `lower_import` needs up to 9 GPRs (6 arg regs + rax + 2 temps) -> max 3 pinned.
     // - Leaf functions need at most 8 GPRs -> max 4 pinned.
-    let mut max_pinned = if has_call_indirect {
+    let mut max_pinned_gpr = if has_call_indirect {
         2
     } else if has_call {
         3
     } else {
         4
     }
-    .min(candidate_regs.len());
+    .min(candidate_gprs.len());
 
     // Prefer caching mem0 base pointer whenever memory accesses outweigh
     // call-site reloads (imported memories save 2 dependent loads per access).
@@ -320,40 +329,60 @@ fn select_pinned_regs(
     } else {
         call_weight.saturating_mul(2).saturating_add(1)
     };
-    let mut reg_cursor = 0;
-    let mem0_base_reg = if can_cache_mem0 && max_pinned > 0 && mem0_weight > mem0_threshold {
-        let reg = candidate_regs[reg_cursor];
-        reg_cursor += 1;
-        max_pinned -= 1;
+    let mut gpr_cursor = 0;
+    let mem0_base_reg = if can_cache_mem0 && max_pinned_gpr > 0 && mem0_weight > mem0_threshold {
+        let reg = candidate_gprs[gpr_cursor];
+        gpr_cursor += 1;
+        max_pinned_gpr -= 1;
         Some(reg)
     } else {
         None
     };
 
+    let max_pinned_fpr = candidate_fprs.len();
     let min_score = call_weight.saturating_mul(2).saturating_add(1);
-    let mut top: SmallVec<[(u32, u32, WasmValType); 4]> = SmallVec::new();
+    let mut top_gpr: SmallVec<[(u32, u32, WasmValType); 4]> = SmallVec::new();
+    let mut top_fpr: SmallVec<[(u32, u32, WasmValType); 4]> = SmallVec::new();
+
     for (idx, &score) in scores.iter().enumerate() {
-        if score <= min_score || max_pinned == 0 {
+        if score <= min_score {
             continue;
         }
         let ty = frame.get_wasm_local_prologue(idx as u32).ty;
-        if !matches!(ty, WasmValType::I32 | WasmValType::I64) {
-            continue;
-        }
-        if top.len() < max_pinned {
-            top.push((score, idx as u32, ty));
-        } else if let Some((min_pos, &(min_s, _, _))) =
-            top.iter().enumerate().min_by_key(|(_, e)| e.0)
-        {
-            if score > min_s {
-                top[min_pos] = (score, idx as u32, ty);
+        match ty {
+            WasmValType::I32 | WasmValType::I64 if max_pinned_gpr > 0 => {
+                if top_gpr.len() < max_pinned_gpr {
+                    top_gpr.push((score, idx as u32, ty));
+                } else if let Some((min_pos, &(min_s, _, _))) =
+                    top_gpr.iter().enumerate().min_by_key(|(_, e)| e.0)
+                {
+                    if score > min_s {
+                        top_gpr[min_pos] = (score, idx as u32, ty);
+                    }
+                }
             }
+            WasmValType::F32 | WasmValType::F64 if max_pinned_fpr > 0 => {
+                if top_fpr.len() < max_pinned_fpr {
+                    top_fpr.push((score, idx as u32, ty));
+                } else if let Some((min_pos, &(min_s, _, _))) =
+                    top_fpr.iter().enumerate().min_by_key(|(_, e)| e.0)
+                {
+                    if score > min_s {
+                        top_fpr[min_pos] = (score, idx as u32, ty);
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    top.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    top_gpr.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    top_fpr.sort_unstable_by(|a, b| b.0.cmp(&a.0));
 
     let mut result = SmallVec::new();
-    for ((_, idx, ty), &reg) in top.into_iter().zip(candidate_regs[reg_cursor..].iter()) {
+    for ((_, idx, ty), &reg) in top_gpr.into_iter().zip(candidate_gprs[gpr_cursor..].iter()) {
+        result.push((idx, reg, ty));
+    }
+    for ((_, idx, ty), &reg) in top_fpr.into_iter().zip(candidate_fprs.iter()) {
         result.push((idx, reg, ty));
     }
     (mem0_base_reg, result)

@@ -219,7 +219,7 @@ where
             load_heap_base_into(self.masm, &heap, mem0_reg)?;
         }
         let num_params = self.context.frame.num_wasm_params();
-        let pinned: SmallVec<[(u32, Reg, WasmValType); 4]> =
+        let pinned: SmallVec<[(u32, Reg, WasmValType); 8]> =
             self.context.frame.pinned_locals().iter().copied().collect();
         for (index, reg, ty) in pinned {
             let size: OperandSize = ty.try_into()?;
@@ -231,6 +231,8 @@ where
                 let zero = match ty {
                     WasmValType::I32 => RegImm::i32(0),
                     WasmValType::I64 => RegImm::i64(0),
+                    WasmValType::F32 => RegImm::f32(0),
+                    WasmValType::F64 => RegImm::f64(0),
                     _ => unreachable!(),
                 };
                 self.masm.mov(writable!(reg), zero, size)?;
