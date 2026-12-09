@@ -70,7 +70,7 @@ use crate::{
     reg::{Reg, writable},
     stack::Val,
 };
-use wasmtime_environ::{DefinedFuncIndex, FuncIndex, PtrSize, VMOffsets};
+use wasmtime_environ::{DefinedFuncIndex, FuncIndex, MemoryIndex, PtrSize, VMOffsets};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum TailCallFrameKind {
@@ -178,12 +178,16 @@ impl FnCall {
             masm,
             context,
         )?;
-        // Reload pinned local registers from their home frame slots after the
+        // Reload pinned local registers and cached mem0 base pointer after the
         // call returns and stack cleanup has restored SP.
         for &(index, reg, ty) in context.frame.pinned_locals() {
             let slot = context.frame.get_wasm_local(index);
             let addr = masm.local_address(slot)?;
             masm.load(addr, writable!(reg), ty.try_into()?)?;
+        }
+        if let Some(mem0_reg) = context.frame.mem0_base_reg() {
+            let heap = env.resolve_heap(MemoryIndex::from_u32(0));
+            crate::codegen::load_heap_base_into(masm, &heap, mem0_reg)?;
         }
         Ok(())
     }

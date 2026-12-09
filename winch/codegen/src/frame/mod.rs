@@ -107,6 +107,10 @@ pub(crate) struct Frame<P: CodeGenPhase> {
     /// Hot `i32`/`i64` WebAssembly locals pinned to dedicated GPRs for the
     /// duration of this function (saved/reloaded around calls).
     pinned_locals: SmallVec<[(u32, Reg, WasmValType); 4]>,
+
+    /// Optional dedicated GPR caching linear memory 0's base pointer
+    /// (loaded in prologue and reloaded after calls).
+    mem0_base_reg: Option<Reg>,
 }
 
 impl Frame<Prologue> {
@@ -175,6 +179,7 @@ impl Frame<Prologue> {
             gc_ref_local_offsets,
             num_wasm_params,
             pinned_locals: SmallVec::new(),
+            mem0_base_reg: None,
         })
     }
 
@@ -203,6 +208,17 @@ impl Frame<Prologue> {
         &self.pinned_locals
     }
 
+    /// Set the dedicated GPR caching linear memory 0's base pointer.
+    pub fn set_mem0_base_reg(&mut self, reg: Option<Reg>) {
+        self.mem0_base_reg = reg;
+    }
+
+    /// Returns the dedicated GPR caching linear memory 0's base pointer, if any.
+    #[inline]
+    pub fn mem0_base_reg(&self) -> Option<Reg> {
+        self.mem0_base_reg
+    }
+
     /// Returns an iterator over all the [`LocalSlot`]s in the frame, including
     /// the [`SpecialLocals`].
     pub fn locals(&self) -> impl Iterator<Item = &LocalSlot> {
@@ -221,6 +237,7 @@ impl Frame<Prologue> {
             gc_ref_local_offsets: self.gc_ref_local_offsets,
             num_wasm_params: self.num_wasm_params,
             pinned_locals: self.pinned_locals,
+            mem0_base_reg: self.mem0_base_reg,
         }
     }
 
@@ -346,6 +363,12 @@ impl Frame<Emission> {
     #[inline]
     pub fn pinned_locals(&self) -> &[(u32, Reg, WasmValType)] {
         &self.pinned_locals
+    }
+
+    /// Returns the dedicated GPR caching linear memory 0's base pointer, if any.
+    #[inline]
+    pub fn mem0_base_reg(&self) -> Option<Reg> {
+        self.mem0_base_reg
     }
 
     /// Get the [`LocalSlot`] for a special local.

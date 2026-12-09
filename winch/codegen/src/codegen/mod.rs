@@ -132,6 +132,21 @@ where
     phase: PhantomData<P>,
 }
 
+/// Load the base pointer of `heap` into `dst`.
+pub(crate) fn load_heap_base_into<M: MacroAssembler>(
+    masm: &mut M,
+    heap: &HeapData,
+    dst: Reg,
+) -> Result<()> {
+    let base = if let Some(offset) = heap.import_from {
+        masm.load_ptr(masm.address_at_vmctx(offset)?, writable!(dst))?;
+        dst
+    } else {
+        vmctx!(M)
+    };
+    masm.load_ptr(masm.address_at_reg(base, heap.offset)?, writable!(dst))
+}
+
 impl<'a, 'translation, 'data, M> CodeGen<'a, 'translation, 'data, M, Prologue>
 where
     M: MacroAssembler,
@@ -198,7 +213,11 @@ where
         self.masm.zero_mem_range(defined_locals_range.as_range())?;
 
         // Initialize pinned local registers (load parameters from their frame
-        // slots; zero-initialize defined locals).
+        // slots; zero-initialize defined locals) and optional cached mem0 base.
+        if let Some(mem0_reg) = self.context.frame.mem0_base_reg() {
+            let heap = self.env.resolve_heap(MemoryIndex::from_u32(0));
+            load_heap_base_into(self.masm, &heap, mem0_reg)?;
+        }
         let num_params = self.context.frame.num_wasm_params();
         let pinned: SmallVec<[(u32, Reg, WasmValType); 4]> =
             self.context.frame.pinned_locals().iter().copied().collect();
@@ -1569,17 +1588,6 @@ where
         self.emit_compute_heap_address(heap, memarg, access_size)
     }
 
-    /// Load the base pointer of `heap` into `dst`.
-    fn load_heap_base_into(masm: &mut M, heap: &HeapData, dst: Reg) -> Result<()> {
-        let base = if let Some(offset) = heap.import_from {
-            masm.load_ptr(masm.address_at_vmctx(offset)?, writable!(dst))?;
-            dst
-        } else {
-            vmctx!(M)
-        };
-        masm.load_ptr(masm.address_at_reg(base, heap.offset)?, writable!(dst))
-    }
-
     /// Emit a WebAssembly load.
     pub fn emit_wasm_load(
         &mut self,
@@ -1601,6 +1609,11 @@ where
 
         let memory_index = memarg_memory_index(arg)?;
         let heap = self.env.resolve_heap(memory_index);
+        let cached_base = if memory_index == MemoryIndex::from_u32(0) {
+            self.context.frame.mem0_base_reg()
+        } else {
+            None
+        };
 
         // Fast path for unchecked 32-bit linear memory scalar loads: fold
         // constant index or SIB `[base + index + disp]` directly into the load
@@ -1636,11 +1649,17 @@ where
                                         }
                                         _ => bail!(CodeGenError::unsupported_wasm_type()),
                                     };
-                                    self.masm.with_scratch::<IntScratch, _>(|masm, scratch| {
-                                        Self::load_heap_base_into(masm, &heap, scratch.inner())?;
-                                        let src = masm.address_at_reg(scratch.inner(), disp as u32)?;
-                                        masm.wasm_load(src, writable!(dst), kind)
-                                    })?;
+                                    if let Some(base_reg) = cached_base {
+                                        let src = self.masm.address_at_reg(base_reg, disp as u32)?;
+                                        self.masm.wasm_load(src, writable!(dst), kind)?;
+                                    } else {
+                                        self.masm.with_scratch::<IntScratch, _>(|masm, scratch| {
+                                            load_heap_base_into(masm, &heap, scratch.inner())?;
+                                            let src =
+                                                masm.address_at_reg(scratch.inner(), disp as u32)?;
+                                            masm.wasm_load(src, writable!(dst), kind)
+                                        })?;
+                                    }
                                     self.context
                                         .stack
                                         .push(TypedReg::new(target_type, dst).into());
@@ -1676,13 +1695,21 @@ where
                                 }
                                 _ => bail!(CodeGenError::unsupported_wasm_type()),
                             };
-                            self.masm.with_scratch::<IntScratch, _>(|masm, scratch| {
-                                Self::load_heap_base_into(masm, &heap, scratch.inner())?;
-                                let src = masm
-                                    .address_at_reg_indexed(scratch.inner(), index.reg, disp)
+                            if let Some(base_reg) = cached_base {
+                                let src = self
+                                    .masm
+                                    .address_at_reg_indexed(base_reg, index.reg, disp)
                                     .unwrap();
-                                masm.wasm_load(src, writable!(dst), kind)
-                            })?;
+                                self.masm.wasm_load(src, writable!(dst), kind)?;
+                            } else {
+                                self.masm.with_scratch::<IntScratch, _>(|masm, scratch| {
+                                    load_heap_base_into(masm, &heap, scratch.inner())?;
+                                    let src = masm
+                                        .address_at_reg_indexed(scratch.inner(), index.reg, disp)
+                                        .unwrap();
+                                    masm.wasm_load(src, writable!(dst), kind)
+                                })?;
+                            }
                             if dst != index.reg {
                                 self.context.free_reg(index.reg);
                             }
@@ -1742,6 +1769,11 @@ where
     pub fn emit_wasm_store(&mut self, arg: &MemArg, kind: StoreKind) -> Result<()> {
         let memory_index = memarg_memory_index(arg)?;
         let heap = self.env.resolve_heap(memory_index);
+        let cached_base = if memory_index == MemoryIndex::from_u32(0) {
+            self.context.frame.mem0_base_reg()
+        } else {
+            None
+        };
 
         // Fast path for unchecked 32-bit linear memory scalar stores: fold
         // constant index or SIB `[base + index + disp]` and store integer
@@ -1795,20 +1827,29 @@ where
                                         self.context.stack.pop(); // pop constant index
                                         let mut emitted_imm = false;
                                         if let Some(imm) = imm_src {
-                                            self.masm.with_scratch::<IntScratch, _>(
-                                                |masm, scratch| {
-                                                    Self::load_heap_base_into(
-                                                        masm,
-                                                        &heap,
-                                                        scratch.inner(),
-                                                    )?;
-                                                    let dst = masm
-                                                        .address_at_reg(scratch.inner(), disp as u32)?;
-                                                    emitted_imm =
-                                                        masm.wasm_store_imm(imm, dst, size)?;
-                                                    wasmtime_environ::error::Ok(())
-                                                },
-                                            )?;
+                                            if let Some(base_reg) = cached_base {
+                                                let dst =
+                                                    self.masm.address_at_reg(base_reg, disp as u32)?;
+                                                emitted_imm =
+                                                    self.masm.wasm_store_imm(imm, dst, size)?;
+                                            } else {
+                                                self.masm.with_scratch::<IntScratch, _>(
+                                                    |masm, scratch| {
+                                                        load_heap_base_into(
+                                                            masm,
+                                                            &heap,
+                                                            scratch.inner(),
+                                                        )?;
+                                                        let dst = masm.address_at_reg(
+                                                            scratch.inner(),
+                                                            disp as u32,
+                                                        )?;
+                                                        emitted_imm =
+                                                            masm.wasm_store_imm(imm, dst, size)?;
+                                                        wasmtime_environ::error::Ok(())
+                                                    },
+                                                )?;
+                                            }
                                         }
                                         if !emitted_imm {
                                             let src_reg = match reg_src {
@@ -1823,18 +1864,26 @@ where
                                                     TypedReg::new(WasmValType::I64, r)
                                                 }
                                             };
-                                            self.masm.with_scratch::<IntScratch, _>(
-                                                |masm, scratch| {
-                                                    Self::load_heap_base_into(
-                                                        masm,
-                                                        &heap,
-                                                        scratch.inner(),
-                                                    )?;
-                                                    let dst = masm
-                                                        .address_at_reg(scratch.inner(), disp as u32)?;
-                                                    masm.wasm_store(src_reg.reg, dst, kind)
-                                                },
-                                            )?;
+                                            if let Some(base_reg) = cached_base {
+                                                let dst =
+                                                    self.masm.address_at_reg(base_reg, disp as u32)?;
+                                                self.masm.wasm_store(src_reg.reg, dst, kind)?;
+                                            } else {
+                                                self.masm.with_scratch::<IntScratch, _>(
+                                                    |masm, scratch| {
+                                                        load_heap_base_into(
+                                                            masm,
+                                                            &heap,
+                                                            scratch.inner(),
+                                                        )?;
+                                                        let dst = masm.address_at_reg(
+                                                            scratch.inner(),
+                                                            disp as u32,
+                                                        )?;
+                                                        masm.wasm_store(src_reg.reg, dst, kind)
+                                                    },
+                                                )?;
+                                            }
                                             self.context.free_reg(src_reg);
                                         }
                                         return Ok(());
@@ -1870,18 +1919,29 @@ where
                                 )?;
                                 let mut emitted_imm = false;
                                 if let Some(imm) = imm_src {
-                                    self.masm.with_scratch::<IntScratch, _>(|masm, scratch| {
-                                        Self::load_heap_base_into(masm, &heap, scratch.inner())?;
-                                        let dst = masm
-                                            .address_at_reg_indexed(
-                                                scratch.inner(),
-                                                index.reg,
-                                                disp,
-                                            )
+                                    if let Some(base_reg) = cached_base {
+                                        let dst = self
+                                            .masm
+                                            .address_at_reg_indexed(base_reg, index.reg, disp)
                                             .unwrap();
-                                        emitted_imm = masm.wasm_store_imm(imm, dst, size)?;
-                                        wasmtime_environ::error::Ok(())
-                                    })?;
+                                        emitted_imm = self.masm.wasm_store_imm(imm, dst, size)?;
+                                    } else {
+                                        self.masm.with_scratch::<IntScratch, _>(
+                                            |masm, scratch| {
+                                                load_heap_base_into(masm, &heap, scratch.inner())?;
+                                                let dst = masm
+                                                    .address_at_reg_indexed(
+                                                        scratch.inner(),
+                                                        index.reg,
+                                                        disp,
+                                                    )
+                                                    .unwrap();
+                                                emitted_imm =
+                                                    masm.wasm_store_imm(imm, dst, size)?;
+                                                wasmtime_environ::error::Ok(())
+                                            },
+                                        )?;
+                                    }
                                 }
                                 if !emitted_imm {
                                     let src_reg = match reg_src {
@@ -1892,17 +1952,27 @@ where
                                             TypedReg::new(WasmValType::I64, r)
                                         }
                                     };
-                                    self.masm.with_scratch::<IntScratch, _>(|masm, scratch| {
-                                        Self::load_heap_base_into(masm, &heap, scratch.inner())?;
-                                        let dst = masm
-                                            .address_at_reg_indexed(
-                                                scratch.inner(),
-                                                index.reg,
-                                                disp,
-                                            )
+                                    if let Some(base_reg) = cached_base {
+                                        let dst = self
+                                            .masm
+                                            .address_at_reg_indexed(base_reg, index.reg, disp)
                                             .unwrap();
-                                        masm.wasm_store(src_reg.reg, dst, kind)
-                                    })?;
+                                        self.masm.wasm_store(src_reg.reg, dst, kind)?;
+                                    } else {
+                                        self.masm.with_scratch::<IntScratch, _>(
+                                            |masm, scratch| {
+                                                load_heap_base_into(masm, &heap, scratch.inner())?;
+                                                let dst = masm
+                                                    .address_at_reg_indexed(
+                                                        scratch.inner(),
+                                                        index.reg,
+                                                        disp,
+                                                    )
+                                                    .unwrap();
+                                                masm.wasm_store(src_reg.reg, dst, kind)
+                                            },
+                                        )?;
+                                    }
                                     self.context.free_reg(src_reg);
                                 }
                                 self.context.free_reg(index);

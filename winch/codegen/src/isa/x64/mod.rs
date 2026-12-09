@@ -20,7 +20,8 @@ use wasmparser::{
 };
 use wasmtime_cranelift::CompiledFunction;
 use wasmtime_environ::{
-    ModuleTranslation, ModuleTypesBuilder, Tunables, VMOffsets, WasmFuncType, WasmValType,
+    MemoryIndex, MemoryKind, MemoryTunables, ModuleTranslation, ModuleTypesBuilder, Tunables,
+    VMOffsets, WasmFuncType, WasmValType,
 };
 
 use self::regs::{fpr_bit_set, gpr_bit_set};
@@ -111,7 +112,7 @@ impl TargetIsa for X64 {
 
         let abi_sig = wasm_sig::<abi::X64ABI>(sig)?;
 
-        let env = FuncEnv::new(
+        let mut env = FuncEnv::new(
             &vmoffsets,
             translation,
             types,
@@ -124,14 +125,31 @@ impl TargetIsa for X64 {
             DefinedLocals::new::<abi::X64ABI>(&type_converter, &mut body, validator)?;
         let mut frame = Frame::new::<abi::X64ABI>(&abi_sig, &defined_locals)?;
         let mut gpr = gpr_bit_set();
-        let pinned = select_pinned_locals(
+        let (can_cache_mem0, mem0_imported) = if !env.translation.module.memories.is_empty() {
+            let heap = env.resolve_heap(MemoryIndex::from_u32(0));
+            let memory_tunables = MemoryTunables::new(tunables, MemoryKind::LinearMemory);
+            let ok = heap.index_type() == WasmValType::I32
+                && heap
+                    .memory
+                    .can_elide_bounds_check(&memory_tunables, env.page_size_log2);
+            (ok, heap.import_from.is_some())
+        } else {
+            (false, false)
+        };
+        let (mem0_base_reg, pinned) = select_pinned_regs(
             &frame,
             body.clone(),
             &[regs::rbx(), regs::r12(), regs::r13(), regs::r15()],
+            can_cache_mem0,
+            mem0_imported,
         );
+        if let Some(reg) = mem0_base_reg {
+            gpr.reserve(reg);
+        }
         for &(_, reg, _) in &pinned {
             gpr.reserve(reg);
         }
+        frame.set_mem0_base_reg(mem0_base_reg);
         frame.set_pinned_locals(pinned);
         let regalloc = RegAlloc::from(gpr, fpr_bit_set());
         let codegen_context = CodeGenContext::new(regalloc, stack, frame, &vmoffsets);
@@ -183,32 +201,37 @@ impl TargetIsa for X64 {
     }
 }
 
-/// Fast single-pass frequency scan selecting up to `candidate_regs.len()` hot
-/// `i32`/`i64` Wasm locals to pin in dedicated GPRs for this function.
-fn select_pinned_locals(
+/// Fast single-pass frequency scan selecting an optional `mem0` base-pointer
+/// register and up to `max_pinned` hot `i32`/`i64` Wasm locals to pin in
+/// dedicated GPRs for this function.
+fn select_pinned_regs(
     frame: &Frame<crate::codegen::Prologue>,
     body: BinaryReader<'_>,
     candidate_regs: &[Reg],
-) -> SmallVec<[(u32, Reg, WasmValType); 4]> {
+    can_cache_mem0: bool,
+    mem0_imported: bool,
+) -> (Option<Reg>, SmallVec<[(u32, Reg, WasmValType); 4]>) {
     let num_locals = frame.wasm_locals_len();
-    if num_locals == 0 || candidate_regs.is_empty() {
-        return SmallVec::new();
+    if candidate_regs.is_empty() || (num_locals == 0 && !can_cache_mem0) {
+        return (None, SmallVec::new());
     }
 
     let mut scores: SmallVec<[u32; 32]> = smallvec![0u32; num_locals];
     let mut loop_stack: SmallVec<[bool; 32]> = SmallVec::new();
     let mut loop_depth: u32 = 0;
     let mut call_weight: u32 = 0;
+    let mut mem0_weight: u32 = 0;
     let mut has_call = false;
     let mut has_call_indirect = false;
 
     let mut ops = OperatorsReader::new(body);
     while !ops.eof() {
         let Ok(op) = ops.read() else {
-            return SmallVec::new();
+            return (None, SmallVec::new());
         };
+        let w = 1u32 << loop_depth.min(4);
         match op {
-            Operator::TryTable { .. } => return SmallVec::new(),
+            Operator::TryTable { .. } => return (None, SmallVec::new()),
             Operator::Loop { .. } => {
                 loop_stack.push(true);
                 loop_depth += 1;
@@ -225,12 +248,39 @@ fn select_pinned_locals(
             | Operator::LocalSet { local_index }
             | Operator::LocalTee { local_index } => {
                 if let Some(s) = scores.get_mut(local_index as usize) {
-                    *s = s.saturating_add(1u32 << loop_depth.min(4));
+                    *s = s.saturating_add(w);
+                }
+            }
+            Operator::I32Load { memarg }
+            | Operator::I64Load { memarg }
+            | Operator::F32Load { memarg }
+            | Operator::F64Load { memarg }
+            | Operator::I32Load8S { memarg }
+            | Operator::I32Load8U { memarg }
+            | Operator::I32Load16S { memarg }
+            | Operator::I32Load16U { memarg }
+            | Operator::I64Load8S { memarg }
+            | Operator::I64Load8U { memarg }
+            | Operator::I64Load16S { memarg }
+            | Operator::I64Load16U { memarg }
+            | Operator::I64Load32S { memarg }
+            | Operator::I64Load32U { memarg }
+            | Operator::I32Store { memarg }
+            | Operator::I64Store { memarg }
+            | Operator::F32Store { memarg }
+            | Operator::F64Store { memarg }
+            | Operator::I32Store8 { memarg }
+            | Operator::I32Store16 { memarg }
+            | Operator::I64Store8 { memarg }
+            | Operator::I64Store16 { memarg }
+            | Operator::I64Store32 { memarg } => {
+                if can_cache_mem0 && matches!(memarg.target, wasmparser::MemArgTarget::Memory(0)) {
+                    mem0_weight = mem0_weight.saturating_add(w);
                 }
             }
             Operator::CallIndirect { .. } | Operator::ReturnCallIndirect { .. } => {
                 has_call_indirect = true;
-                call_weight = call_weight.saturating_add(1u32 << loop_depth.min(4));
+                call_weight = call_weight.saturating_add(w);
             }
             Operator::Call { .. }
             | Operator::ReturnCall { .. }
@@ -244,7 +294,7 @@ fn select_pinned_locals(
             | Operator::TableFill { .. }
             | Operator::TableInit { .. } => {
                 has_call = true;
-                call_weight = call_weight.saturating_add(1u32 << loop_depth.min(4));
+                call_weight = call_weight.saturating_add(w);
             }
             _ => {}
         }
@@ -254,7 +304,7 @@ fn select_pinned_locals(
     // - `lower_funcref` needs up to 10 GPRs (6 arg regs + rax + 3 temps) -> max 2 pinned.
     // - `lower_import` needs up to 9 GPRs (6 arg regs + rax + 2 temps) -> max 3 pinned.
     // - Leaf functions need at most 8 GPRs -> max 4 pinned.
-    let max_pinned = if has_call_indirect {
+    let mut max_pinned = if has_call_indirect {
         2
     } else if has_call {
         3
@@ -263,10 +313,27 @@ fn select_pinned_locals(
     }
     .min(candidate_regs.len());
 
+    // Prefer caching mem0 base pointer whenever memory accesses outweigh
+    // call-site reloads (imported memories save 2 dependent loads per access).
+    let mem0_threshold = if mem0_imported {
+        call_weight.saturating_add(1)
+    } else {
+        call_weight.saturating_mul(2).saturating_add(1)
+    };
+    let mut reg_cursor = 0;
+    let mem0_base_reg = if can_cache_mem0 && max_pinned > 0 && mem0_weight > mem0_threshold {
+        let reg = candidate_regs[reg_cursor];
+        reg_cursor += 1;
+        max_pinned -= 1;
+        Some(reg)
+    } else {
+        None
+    };
+
     let min_score = call_weight.saturating_mul(2).saturating_add(1);
     let mut top: SmallVec<[(u32, u32, WasmValType); 4]> = SmallVec::new();
     for (idx, &score) in scores.iter().enumerate() {
-        if score <= min_score {
+        if score <= min_score || max_pinned == 0 {
             continue;
         }
         let ty = frame.get_wasm_local_prologue(idx as u32).ty;
@@ -286,8 +353,8 @@ fn select_pinned_locals(
     top.sort_unstable_by(|a, b| b.0.cmp(&a.0));
 
     let mut result = SmallVec::new();
-    for ((_, idx, ty), &reg) in top.into_iter().zip(candidate_regs.iter()) {
+    for ((_, idx, ty), &reg) in top.into_iter().zip(candidate_regs[reg_cursor..].iter()) {
         result.push((idx, reg, ty));
     }
-    result
+    (mem0_base_reg, result)
 }
