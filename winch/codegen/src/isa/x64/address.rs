@@ -45,4 +45,9 @@ impl Address {
             _ => false,
         }
     }
+
+    /// Check if the address can be written to (not a constant pool entry).
+    pub fn is_writable(&self) -> bool {
+        !matches!(self, Self::Const(_))
+    }
 }

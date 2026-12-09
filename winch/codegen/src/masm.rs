@@ -1488,6 +1488,23 @@ pub(crate) trait MacroAssembler {
     /// of the given register.
     fn address_at_reg(&self, reg: Reg, offset: u32) -> Result<Self::Address>;
 
+    /// Construct an indexed address `base + index + offset`, if supported by
+    /// the target ISA.
+    fn address_at_reg_indexed(&self, _base: Reg, _index: Reg, _offset: i32) -> Option<Self::Address> {
+        None
+    }
+
+    /// Store an integer immediate directly to untrusted Wasm linear memory, if
+    /// supported by the target ISA. Returns `Ok(true)` if emitted.
+    fn wasm_store_imm(
+        &mut self,
+        _src: RegImm,
+        _dst: Self::Address,
+        _size: OperandSize,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Construct an address relative to the frame pointer.
     fn address_at_fp(&self, offset: i64) -> Result<Self::Address>;
 

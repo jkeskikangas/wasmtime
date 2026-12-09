@@ -1120,6 +1120,39 @@ impl Masm for MacroAssembler {
         Ok(Address::offset(reg, offset))
     }
 
+    fn address_at_reg_indexed(&self, base: Reg, index: Reg, offset: i32) -> Option<Self::Address> {
+        Some(Address::ImmRegRegShift {
+            simm32: offset,
+            base,
+            index,
+            shift: 0,
+        })
+    }
+
+    fn wasm_store_imm(
+        &mut self,
+        src: RegImm,
+        dst: Self::Address,
+        size: OperandSize,
+    ) -> Result<bool> {
+        let imm32 = match (src, size) {
+            (RegImm::Imm(I::I32(v)), OperandSize::S8) => Some(v as i8 as i32),
+            (RegImm::Imm(I::I32(v)), OperandSize::S16) => Some(v as i16 as i32),
+            (RegImm::Imm(I::I32(v)), OperandSize::S32) => Some(v as i32),
+            (RegImm::Imm(I::I64(v)), OperandSize::S8) => Some(v as i8 as i32),
+            (RegImm::Imm(I::I64(v)), OperandSize::S16) => Some(v as i16 as i32),
+            (RegImm::Imm(I::I64(v)), OperandSize::S32) => Some(v as i32),
+            (RegImm::Imm(I::I64(v)), OperandSize::S64) => i32::try_from(v as i64).ok(),
+            _ => None,
+        };
+        if let Some(imm32) = imm32 {
+            self.asm.mov_im(imm32, &dst, size, UNTRUSTED_FLAGS);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     fn address_at_fp(&self, offset: i64) -> Result<Self::Address> {
         Ok(Address::offset_i32(rbp(), i32::try_from(offset)?))
     }

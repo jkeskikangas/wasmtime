@@ -1542,6 +1542,17 @@ where
         self.emit_compute_heap_address(heap, memarg, access_size)
     }
 
+    /// Load the base pointer of `heap` into `dst`.
+    fn load_heap_base_into(masm: &mut M, heap: &HeapData, dst: Reg) -> Result<()> {
+        let base = if let Some(offset) = heap.import_from {
+            masm.load_ptr(masm.address_at_vmctx(offset)?, writable!(dst))?;
+            dst
+        } else {
+            vmctx!(M)
+        };
+        masm.load_ptr(masm.address_at_reg(base, heap.offset)?, writable!(dst))
+    }
+
     /// Emit a WebAssembly load.
     pub fn emit_wasm_load(
         &mut self,
@@ -1555,12 +1566,108 @@ where
             this.context
                 .stack
                 .push(TypedReg::new(target_type, dst).into());
-            this.context.free_reg(addr);
+            if dst != addr {
+                this.context.free_reg(addr);
+            }
             Ok(())
         };
 
         let memory_index = memarg_memory_index(arg)?;
         let heap = self.env.resolve_heap(memory_index);
+
+        // Fast path for unchecked 32-bit linear memory scalar loads: fold
+        // constant index or SIB `[base + index + disp]` directly into the load
+        // and reuse the index register for integer results.
+        if matches!(kind, LoadKind::Operand(_) | LoadKind::ScalarExtend(_))
+            && heap.index_type() == WasmValType::I32
+            && self.env.ptr_type() == WasmValType::I64
+        {
+            let access_size = kind.derive_operand_size();
+            let memory_tunables = MemoryTunables::new(self.tunables, MemoryKind::LinearMemory);
+            let can_elide = heap
+                .memory
+                .can_elide_bounds_check(&memory_tunables, self.env.page_size_log2);
+            let guard_limit = self.tunables.memory_reservation + self.tunables.memory_guard_size;
+            let max_byte_size = heap.memory.maximum_byte_size().unwrap_or(u64::MAX);
+
+            if can_elide {
+                if let Some(Val::I32(c)) = self.context.stack.peek().copied() {
+                    if let Some(eff_offset) = (c as u32 as u64).checked_add(arg.offset) {
+                        if let Some(end) = eff_offset.checked_add(access_size.bytes() as u64) {
+                            if end <= max_byte_size && end <= guard_limit {
+                                if let Ok(disp) = i32::try_from(eff_offset) {
+                                    self.context.stack.pop();
+                                    let dst = match target_type {
+                                        WasmValType::I32 | WasmValType::I64 => {
+                                            self.context.any_gpr(self.masm)?
+                                        }
+                                        WasmValType::F32 | WasmValType::F64 => {
+                                            self.context.any_fpr(self.masm)?
+                                        }
+                                        WasmValType::V128 => {
+                                            self.context.reg_for_type(target_type, self.masm)?
+                                        }
+                                        _ => bail!(CodeGenError::unsupported_wasm_type()),
+                                    };
+                                    self.masm.with_scratch::<IntScratch, _>(|masm, scratch| {
+                                        Self::load_heap_base_into(masm, &heap, scratch.inner())?;
+                                        let src = masm.address_at_reg(scratch.inner(), disp as u32)?;
+                                        masm.wasm_load(src, writable!(dst), kind)
+                                    })?;
+                                    self.context
+                                        .stack
+                                        .push(TypedReg::new(target_type, dst).into());
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                } else if let Ok(offset_u32) = u32::try_from(arg.offset) {
+                    if let Ok(disp) = i32::try_from(offset_u32) {
+                        let offset_with_access =
+                            (access_size.bytes() as u64) + (offset_u32 as u64);
+                        if offset_with_access <= max_byte_size
+                            && u64::from(u32::MAX) <= guard_limit.saturating_sub(offset_with_access)
+                            && self
+                                .masm
+                                .address_at_reg_indexed(vmctx!(M), vmctx!(M), 0)
+                                .is_some()
+                        {
+                            let index = self.context.pop_to_reg(self.masm, None)?;
+                            self.masm.mov(
+                                writable!(index.reg),
+                                index.reg.into(),
+                                OperandSize::S32,
+                            )?;
+                            let dst = match target_type {
+                                WasmValType::I32 | WasmValType::I64 => index.reg,
+                                WasmValType::F32 | WasmValType::F64 => {
+                                    self.context.any_fpr(self.masm)?
+                                }
+                                WasmValType::V128 => {
+                                    self.context.reg_for_type(target_type, self.masm)?
+                                }
+                                _ => bail!(CodeGenError::unsupported_wasm_type()),
+                            };
+                            self.masm.with_scratch::<IntScratch, _>(|masm, scratch| {
+                                Self::load_heap_base_into(masm, &heap, scratch.inner())?;
+                                let src = masm
+                                    .address_at_reg_indexed(scratch.inner(), index.reg, disp)
+                                    .unwrap();
+                                masm.wasm_load(src, writable!(dst), kind)
+                            })?;
+                            if dst != index.reg {
+                                self.context.free_reg(index.reg);
+                            }
+                            self.context
+                                .stack
+                                .push(TypedReg::new(target_type, dst).into());
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
 
         // Ensure that the destination register is not allocated if
         // `emit_compute_heap_address` does not return an address.
@@ -1590,7 +1697,7 @@ where
 
                 if let Some(addr) = maybe_addr {
                     let dst = match target_type {
-                        WasmValType::I32 | WasmValType::I64 => self.context.any_gpr(self.masm)?,
+                        WasmValType::I32 | WasmValType::I64 => addr,
                         WasmValType::F32 | WasmValType::F64 => self.context.any_fpr(self.masm)?,
                         WasmValType::V128 => self.context.reg_for_type(target_type, self.masm)?,
                         _ => bail!(CodeGenError::unsupported_wasm_type()),
@@ -1608,6 +1715,178 @@ where
     pub fn emit_wasm_store(&mut self, arg: &MemArg, kind: StoreKind) -> Result<()> {
         let memory_index = memarg_memory_index(arg)?;
         let heap = self.env.resolve_heap(memory_index);
+
+        // Fast path for unchecked 32-bit linear memory scalar stores: fold
+        // constant index or SIB `[base + index + disp]` and store integer
+        // immediates directly when supported.
+        if let StoreKind::Operand(size) = kind {
+            if heap.index_type() == WasmValType::I32 && self.env.ptr_type() == WasmValType::I64 {
+                let memory_tunables = MemoryTunables::new(self.tunables, MemoryKind::LinearMemory);
+                let can_elide = heap
+                    .memory
+                    .can_elide_bounds_check(&memory_tunables, self.env.page_size_log2);
+                let guard_limit =
+                    self.tunables.memory_reservation + self.tunables.memory_guard_size;
+                let max_byte_size = heap.memory.maximum_byte_size().unwrap_or(u64::MAX);
+
+                if can_elide {
+                    // Check if we can emit an immediate store directly (without
+                    // materializing the stored value into a register).
+                    let imm_src = match (self.context.stack.peek().copied(), size) {
+                        (Some(Val::I32(v)), OperandSize::S8 | OperandSize::S16 | OperandSize::S32) => {
+                            Some(RegImm::i32(v))
+                        }
+                        (Some(Val::I64(v)), OperandSize::S8 | OperandSize::S16 | OperandSize::S32) => {
+                            Some(RegImm::i64(v))
+                        }
+                        (Some(Val::I64(v)), OperandSize::S64) if i32::try_from(v).is_ok() => {
+                            Some(RegImm::i64(v))
+                        }
+                        _ => None,
+                    };
+
+                    // Peek the index (slot right below the value on the stack).
+                    let stack_len = self.context.stack.len();
+                    let index_val = if stack_len >= 2 {
+                        Some(self.context.stack.inner()[stack_len - 2])
+                    } else {
+                        None
+                    };
+
+                    // Case 1: constant index.
+                    if let Some(Val::I32(c)) = index_val {
+                        if let Some(eff_offset) = (c as u32 as u64).checked_add(arg.offset) {
+                            if let Some(end) = eff_offset.checked_add(size.bytes() as u64) {
+                                if end <= max_byte_size && end <= guard_limit {
+                                    if let Ok(disp) = i32::try_from(eff_offset) {
+                                        let reg_src = if imm_src.is_some() {
+                                            self.context.stack.pop();
+                                            None
+                                        } else {
+                                            Some(self.context.pop_to_reg(self.masm, None)?)
+                                        };
+                                        self.context.stack.pop(); // pop constant index
+                                        let mut emitted_imm = false;
+                                        if let Some(imm) = imm_src {
+                                            self.masm.with_scratch::<IntScratch, _>(
+                                                |masm, scratch| {
+                                                    Self::load_heap_base_into(
+                                                        masm,
+                                                        &heap,
+                                                        scratch.inner(),
+                                                    )?;
+                                                    let dst = masm
+                                                        .address_at_reg(scratch.inner(), disp as u32)?;
+                                                    emitted_imm =
+                                                        masm.wasm_store_imm(imm, dst, size)?;
+                                                    wasmtime_environ::error::Ok(())
+                                                },
+                                            )?;
+                                        }
+                                        if !emitted_imm {
+                                            let src_reg = match reg_src {
+                                                Some(r) => r,
+                                                None => {
+                                                    let r = self.context.any_gpr(self.masm)?;
+                                                    self.masm.mov(
+                                                        writable!(r),
+                                                        imm_src.unwrap(),
+                                                        size,
+                                                    )?;
+                                                    TypedReg::new(WasmValType::I64, r)
+                                                }
+                                            };
+                                            self.masm.with_scratch::<IntScratch, _>(
+                                                |masm, scratch| {
+                                                    Self::load_heap_base_into(
+                                                        masm,
+                                                        &heap,
+                                                        scratch.inner(),
+                                                    )?;
+                                                    let dst = masm
+                                                        .address_at_reg(scratch.inner(), disp as u32)?;
+                                                    masm.wasm_store(src_reg.reg, dst, kind)
+                                                },
+                                            )?;
+                                            self.context.free_reg(src_reg);
+                                        }
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Case 2: dynamic index with SIB `[base + index + disp]`.
+                    if let Ok(offset_u32) = u32::try_from(arg.offset) {
+                        if let Ok(disp) = i32::try_from(offset_u32) {
+                            let offset_with_access = (size.bytes() as u64) + (offset_u32 as u64);
+                            if offset_with_access <= max_byte_size
+                                && u64::from(u32::MAX)
+                                    <= guard_limit.saturating_sub(offset_with_access)
+                                && self
+                                    .masm
+                                    .address_at_reg_indexed(vmctx!(M), vmctx!(M), 0)
+                                    .is_some()
+                            {
+                                let reg_src = if imm_src.is_some() {
+                                    self.context.stack.pop();
+                                    None
+                                } else {
+                                    Some(self.context.pop_to_reg(self.masm, None)?)
+                                };
+                                let index = self.context.pop_to_reg(self.masm, None)?;
+                                self.masm.mov(
+                                    writable!(index.reg),
+                                    index.reg.into(),
+                                    OperandSize::S32,
+                                )?;
+                                let mut emitted_imm = false;
+                                if let Some(imm) = imm_src {
+                                    self.masm.with_scratch::<IntScratch, _>(|masm, scratch| {
+                                        Self::load_heap_base_into(masm, &heap, scratch.inner())?;
+                                        let dst = masm
+                                            .address_at_reg_indexed(
+                                                scratch.inner(),
+                                                index.reg,
+                                                disp,
+                                            )
+                                            .unwrap();
+                                        emitted_imm = masm.wasm_store_imm(imm, dst, size)?;
+                                        wasmtime_environ::error::Ok(())
+                                    })?;
+                                }
+                                if !emitted_imm {
+                                    let src_reg = match reg_src {
+                                        Some(r) => r,
+                                        None => {
+                                            let r = self.context.any_gpr(self.masm)?;
+                                            self.masm.mov(writable!(r), imm_src.unwrap(), size)?;
+                                            TypedReg::new(WasmValType::I64, r)
+                                        }
+                                    };
+                                    self.masm.with_scratch::<IntScratch, _>(|masm, scratch| {
+                                        Self::load_heap_base_into(masm, &heap, scratch.inner())?;
+                                        let dst = masm
+                                            .address_at_reg_indexed(
+                                                scratch.inner(),
+                                                index.reg,
+                                                disp,
+                                            )
+                                            .unwrap();
+                                        masm.wasm_store(src_reg.reg, dst, kind)
+                                    })?;
+                                    self.context.free_reg(src_reg);
+                                }
+                                self.context.free_reg(index);
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let src = self.context.pop_to_reg(self.masm, None)?;
 
         let maybe_addr = match kind {

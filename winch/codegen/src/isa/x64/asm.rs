@@ -409,7 +409,7 @@ impl Assembler {
 
     /// Register-to-memory move.
     pub fn mov_rm(&mut self, src: Reg, addr: &Address, size: OperandSize, flags: MemFlagsData) {
-        assert!(addr.is_offset());
+        assert!(addr.is_writable());
         let dst = Self::to_synthetic_amode(addr, flags);
         let inst = match size {
             OperandSize::S8 => asm::inst::movb_mr::new(dst, src).into(),
@@ -423,7 +423,7 @@ impl Assembler {
 
     /// Immediate-to-memory move.
     pub fn mov_im(&mut self, src: i32, addr: &Address, size: OperandSize, flags: MemFlagsData) {
-        assert!(addr.is_offset());
+        assert!(addr.is_writable());
         let dst = Self::to_synthetic_amode(addr, flags);
         let inst = match size {
             OperandSize::S8 => {
