@@ -1216,6 +1216,23 @@ impl Masm for MacroAssembler {
         Ok(true)
     }
 
+    fn supports_float_branch(&self) -> bool {
+        true
+    }
+
+    fn float_branch(
+        &mut self,
+        kind: IntCmpKind,
+        lhs: Reg,
+        rhs: Reg,
+        taken: MachLabel,
+        size: OperandSize,
+    ) -> Result<()> {
+        self.asm.ucomis(lhs, rhs, size);
+        self.asm.jmp_if(kind, taken);
+        Ok(())
+    }
+
     fn address_at_fp(&self, offset: i64) -> Result<Self::Address> {
         Ok(Address::offset_i32(rbp(), i32::try_from(offset)?))
     }

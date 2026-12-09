@@ -463,13 +463,17 @@ where
         let mut ops = OperatorsReader::new(body);
         while !ops.eof() {
             let offset = ops.original_position();
-            // All i32/i64 comparison operators (0x45..=0x5a) are single-byte
+            // All i32/i64 comparison operators (0x45..=0x5a) and ordered
+            // f32/f64 comparisons (0x5d..=0x60, 0x63..=0x66) are single-byte
             // opcodes with no immediates. Peek the following opcode byte to
             // fuse with `if` (0x04) or `br_if` (0x0d).
             let mut peek = ops.get_binary_reader();
             self.context.next_op_is_branch = self.context.reachable
                 && peek.bytes_remaining() >= 2
-                && matches!(peek.read_u8(), Ok(0x45..=0x5a))
+                && matches!(
+                    peek.read_u8(),
+                    Ok(0x45..=0x5a | 0x5d..=0x60 | 0x63..=0x66)
+                )
                 && matches!(peek.read_u8(), Ok(0x04 | 0x0d));
             ops.visit_operator(&mut ValidateThenVisit(
                 validator.simd_visitor(offset),
@@ -1681,12 +1685,15 @@ where
                                 .address_at_reg_indexed(vmctx!(M), vmctx!(M), 0)
                                 .is_some()
                         {
+                            let idx_is_local = matches!(self.context.stack.peek(), Some(Val::Local(_)));
                             let index = self.context.pop_to_reg(self.masm, None)?;
-                            self.masm.mov(
-                                writable!(index.reg),
-                                index.reg.into(),
-                                OperandSize::S32,
-                            )?;
+                            if !idx_is_local {
+                                self.masm.mov(
+                                    writable!(index.reg),
+                                    index.reg.into(),
+                                    OperandSize::S32,
+                                )?;
+                            }
                             let dst = match target_type {
                                 WasmValType::I32 | WasmValType::I64 => index.reg,
                                 WasmValType::F32 | WasmValType::F64 => {

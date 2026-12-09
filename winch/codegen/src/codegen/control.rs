@@ -500,7 +500,15 @@ impl ControlStackFrame {
                     let (kind, lhs, rhs) =
                         context.pop_pending_cmp_operands(masm, self.params::<M>()?.regs(), cmp)?;
                     self.init(masm, context)?;
-                    context.emit_pending_branch(masm, kind.invert(), lhs.reg, rhs, cont, cmp.size)?;
+                    context.emit_pending_branch(
+                        masm,
+                        kind.invert(),
+                        lhs.reg,
+                        rhs,
+                        cont,
+                        cmp.size,
+                        cmp.is_float,
+                    )?;
                     context.free_reg(lhs);
                     if let PendingCmpRhs::RegImm(RegImm::Reg(r)) = rhs {
                         context.free_reg(r);

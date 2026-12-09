@@ -1578,6 +1578,24 @@ pub(crate) trait MacroAssembler {
         Ok(false)
     }
 
+    /// Emit `ucomis(lhs, rhs); jcc(kind, taken)` for fused ordered float
+    /// comparisons (`lt`/`le`/`gt`/`ge`), if supported by the target ISA.
+    fn float_branch(
+        &mut self,
+        _kind: IntCmpKind,
+        _lhs: Reg,
+        _rhs: Reg,
+        _taken: MachLabel,
+        _size: OperandSize,
+    ) -> Result<()> {
+        unreachable!("float_branch only called when supports_float_branch() is true")
+    }
+
+    /// Returns `true` if the target ISA supports `float_branch`.
+    fn supports_float_branch(&self) -> bool {
+        false
+    }
+
     /// Construct an address relative to the frame pointer.
     fn address_at_fp(&self, offset: i64) -> Result<Self::Address>;
 

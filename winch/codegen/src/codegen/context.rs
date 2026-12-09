@@ -30,16 +30,21 @@ pub(crate) enum PendingCmpRhs {
     Local(u32),
 }
 
-/// A deferred integer comparison that will be fused with an immediately
-/// following `if` or `br_if` instruction.
+/// A deferred integer or ordered float comparison that will be fused with an
+/// immediately following `if` or `br_if` instruction.
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct PendingCmp {
-    /// Comparison condition.
+    /// Comparison condition (for floats, the equivalent unsigned `ucomis` condition).
     pub kind: IntCmpKind,
     /// Operand width (`S32` or `S64`).
     pub size: OperandSize,
     /// Whether this comparison is a unary `eqz` (comparing against 0).
     pub is_eqz: bool,
+    /// Whether this comparison is an ordered float comparison (`f32`/`f64` `lt`/`le`/`gt`/`ge`).
+    pub is_float: bool,
+    /// For float `lt`/`le`, swap operands so `ucomis(rhs, lhs)` sets CF/ZF
+    /// cleanly for `ja`/`jae`/`jbe`/`jb` even on NaN.
+    pub swap_float: bool,
 }
 
 /// The code generation context.
@@ -1353,6 +1358,15 @@ impl<'a> CodeGenContext<'a, Emission> {
         cmp: PendingCmp,
     ) -> Result<(IntCmpKind, TypedReg, PendingCmpRhs)> {
         self.without(excluded_regs, masm, |cx, masm| {
+            if cmp.is_float {
+                let rhs = cx.pop_to_reg(masm, None)?;
+                let lhs = cx.pop_to_reg(masm, None)?;
+                if cmp.swap_float {
+                    return Ok((cmp.kind, rhs, PendingCmpRhs::RegImm(RegImm::reg(lhs.reg))));
+                } else {
+                    return Ok((cmp.kind, lhs, PendingCmpRhs::RegImm(RegImm::reg(rhs.reg))));
+                }
+            }
             if cmp.is_eqz {
                 let lhs = cx.pop_to_reg(masm, None)?;
                 let rhs = match cmp.size {
@@ -1417,7 +1431,14 @@ impl<'a> CodeGenContext<'a, Emission> {
         rhs: PendingCmpRhs,
         taken: cranelift_codegen::MachLabel,
         size: OperandSize,
+        is_float: bool,
     ) -> Result<()> {
+        if is_float {
+            let PendingCmpRhs::RegImm(RegImm::Reg(rhs_reg)) = rhs else {
+                unreachable!()
+            };
+            return masm.float_branch(kind, lhs, rhs_reg, taken, size);
+        }
         match rhs {
             PendingCmpRhs::RegImm(ri) => masm.branch(kind, lhs, ri, taken, size),
             PendingCmpRhs::Local(index) => {

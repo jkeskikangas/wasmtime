@@ -1012,83 +1012,35 @@ where
     }
 
     fn visit_f32_lt(&mut self) -> Self::Output {
-        self.context.float_cmp_op(
-            self.masm,
-            OperandSize::S32,
-            &mut |masm: &mut M, dst, src1, src2, size| {
-                masm.float_cmp_with_set(writable!(dst), src1, src2, FloatCmpKind::Lt, size)
-            },
-        )
+        self.cmp_floats_ordered(FloatCmpKind::Lt, OperandSize::S32)
     }
 
     fn visit_f64_lt(&mut self) -> Self::Output {
-        self.context.float_cmp_op(
-            self.masm,
-            OperandSize::S64,
-            &mut |masm: &mut M, dst, src1, src2, size| {
-                masm.float_cmp_with_set(writable!(dst), src1, src2, FloatCmpKind::Lt, size)
-            },
-        )
+        self.cmp_floats_ordered(FloatCmpKind::Lt, OperandSize::S64)
     }
 
     fn visit_f32_gt(&mut self) -> Self::Output {
-        self.context.float_cmp_op(
-            self.masm,
-            OperandSize::S32,
-            &mut |masm: &mut M, dst, src1, src2, size| {
-                masm.float_cmp_with_set(writable!(dst), src1, src2, FloatCmpKind::Gt, size)
-            },
-        )
+        self.cmp_floats_ordered(FloatCmpKind::Gt, OperandSize::S32)
     }
 
     fn visit_f64_gt(&mut self) -> Self::Output {
-        self.context.float_cmp_op(
-            self.masm,
-            OperandSize::S64,
-            &mut |masm: &mut M, dst, src1, src2, size| {
-                masm.float_cmp_with_set(writable!(dst), src1, src2, FloatCmpKind::Gt, size)
-            },
-        )
+        self.cmp_floats_ordered(FloatCmpKind::Gt, OperandSize::S64)
     }
 
     fn visit_f32_le(&mut self) -> Self::Output {
-        self.context.float_cmp_op(
-            self.masm,
-            OperandSize::S32,
-            &mut |masm: &mut M, dst, src1, src2, size| {
-                masm.float_cmp_with_set(writable!(dst), src1, src2, FloatCmpKind::Le, size)
-            },
-        )
+        self.cmp_floats_ordered(FloatCmpKind::Le, OperandSize::S32)
     }
 
     fn visit_f64_le(&mut self) -> Self::Output {
-        self.context.float_cmp_op(
-            self.masm,
-            OperandSize::S64,
-            &mut |masm: &mut M, dst, src1, src2, size| {
-                masm.float_cmp_with_set(writable!(dst), src1, src2, FloatCmpKind::Le, size)
-            },
-        )
+        self.cmp_floats_ordered(FloatCmpKind::Le, OperandSize::S64)
     }
 
     fn visit_f32_ge(&mut self) -> Self::Output {
-        self.context.float_cmp_op(
-            self.masm,
-            OperandSize::S32,
-            &mut |masm: &mut M, dst, src1, src2, size| {
-                masm.float_cmp_with_set(writable!(dst), src1, src2, FloatCmpKind::Ge, size)
-            },
-        )
+        self.cmp_floats_ordered(FloatCmpKind::Ge, OperandSize::S32)
     }
 
     fn visit_f64_ge(&mut self) -> Self::Output {
-        self.context.float_cmp_op(
-            self.masm,
-            OperandSize::S64,
-            &mut |masm: &mut M, dst, src1, src2, size| {
-                masm.float_cmp_with_set(writable!(dst), src1, src2, FloatCmpKind::Ge, size)
-            },
-        )
+        self.cmp_floats_ordered(FloatCmpKind::Ge, OperandSize::S64)
     }
 
     fn visit_f32_convert_i32_s(&mut self) -> Self::Output {
@@ -1385,6 +1337,8 @@ where
                 kind: IntCmpKind::Eq,
                 size: S32,
                 is_eqz: true,
+                is_float: false,
+                swap_float: false,
             });
             return Ok(());
         }
@@ -1403,6 +1357,8 @@ where
                 kind: IntCmpKind::Eq,
                 size: S64,
                 is_eqz: true,
+                is_float: false,
+                swap_float: false,
             });
             return Ok(());
         }
@@ -2174,8 +2130,15 @@ where
             (*frame.label(), cmp_kind)
         };
 
-        self.context
-            .emit_pending_branch(self.masm, cmp, lhs.reg, rhs, label, cmp_size)?;
+        self.context.emit_pending_branch(
+            self.masm,
+            cmp,
+            lhs.reg,
+            rhs,
+            label,
+            cmp_size,
+            pending_cmp.map_or(false, |c| c.is_float),
+        )?;
         self.context.free_reg(lhs);
         if pending_cmp.is_some() {
             if let PendingCmpRhs::RegImm(RegImm::Reg(r)) = rhs {
@@ -4858,12 +4821,41 @@ impl<'a, 'translation, 'data, M> CodeGen<'a, 'translation, 'data, M, Emission>
 where
     M: MacroAssembler,
 {
+    fn cmp_floats_ordered(&mut self, kind: FloatCmpKind, size: OperandSize) -> Result<()> {
+        if self.context.next_op_is_branch && self.masm.supports_float_branch() {
+            let (int_kind, swap_float) = match kind {
+                FloatCmpKind::Gt => (IntCmpKind::GtU, false),
+                FloatCmpKind::Ge => (IntCmpKind::GeU, false),
+                FloatCmpKind::Lt => (IntCmpKind::GtU, true),
+                FloatCmpKind::Le => (IntCmpKind::GeU, true),
+                _ => unreachable!(),
+            };
+            self.context.pending_cmp = Some(PendingCmp {
+                kind: int_kind,
+                size,
+                is_eqz: false,
+                is_float: true,
+                swap_float,
+            });
+            return Ok(());
+        }
+        self.context.float_cmp_op(
+            self.masm,
+            size,
+            |masm: &mut M, dst, src1, src2, size| {
+                masm.float_cmp_with_set(writable!(dst), src1, src2, kind, size)
+            },
+        )
+    }
+
     fn cmp_i32s(&mut self, kind: IntCmpKind) -> Result<()> {
         if self.context.next_op_is_branch {
             self.context.pending_cmp = Some(PendingCmp {
                 kind,
                 size: OperandSize::S32,
                 is_eqz: false,
+                is_float: false,
+                swap_float: false,
             });
             return Ok(());
         }
@@ -4877,6 +4869,8 @@ where
                 kind,
                 size: OperandSize::S64,
                 is_eqz: false,
+                is_float: false,
+                swap_float: false,
             });
             return Ok(());
         }
