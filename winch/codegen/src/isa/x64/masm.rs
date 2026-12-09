@@ -1128,7 +1128,11 @@ impl Masm for MacroAssembler {
         match src2 {
             RegImm::Imm(imm) => {
                 if let Some(v) = imm.to_i32() {
-                    self.asm.cmp_ir(src1, v, size);
+                    if v == 0 {
+                        self.asm.test_rr(src1, src1, size);
+                    } else {
+                        self.asm.cmp_ir(src1, v, size);
+                    }
                 } else {
                     self.with_scratch::<IntScratch, _>(|masm, scratch| {
                         masm.load_constant(&imm, scratch.writable(), size)?;
@@ -3572,6 +3576,10 @@ impl MacroAssembler {
 
     fn load_constant(&mut self, constant: &I, dst: WritableReg, size: OperandSize) -> Result<()> {
         match constant {
+            I::I32(0) | I::I64(0) => {
+                self.asm.xor_rr(dst.to_reg(), dst, OperandSize::S32);
+                Ok(())
+            }
             I::I32(v) => Ok(self.asm.mov_ir(*v as u64, dst, size)),
             I::I64(v) => Ok(self.asm.mov_ir(*v, dst, size)),
             I::F32(_) => Ok(self.asm.load_fp_const(dst, &constant.to_bytes(), size)),

@@ -763,8 +763,14 @@ impl Assembler {
         let inst = match size {
             OperandSize::S8 => asm::inst::subb_mi::new(dst, u8::try_from(imm).unwrap()).into(),
             OperandSize::S16 => asm::inst::subw_mi::new(dst, u16::try_from(imm).unwrap()).into(),
-            OperandSize::S32 => asm::inst::subl_mi::new(dst, imm as u32).into(),
-            OperandSize::S64 => asm::inst::subq_mi_sxl::new(dst, imm).into(),
+            OperandSize::S32 => match i8::try_from(imm) {
+                Ok(imm8) => asm::inst::subl_mi_sxb::new(dst, imm8).into(),
+                Err(_) => asm::inst::subl_mi::new(dst, imm as u32).into(),
+            },
+            OperandSize::S64 => match i8::try_from(imm) {
+                Ok(imm8) => asm::inst::subq_mi_sxb::new(dst, imm8).into(),
+                Err(_) => asm::inst::subq_mi_sxl::new(dst, imm).into(),
+            },
             OperandSize::S128 => unimplemented!(),
         };
         self.emit(Inst::External { inst });
@@ -788,8 +794,14 @@ impl Assembler {
         let inst = match size {
             OperandSize::S8 => asm::inst::andb_mi::new(dst, u8::try_from(imm).unwrap()).into(),
             OperandSize::S16 => asm::inst::andw_mi::new(dst, u16::try_from(imm).unwrap()).into(),
-            OperandSize::S32 => asm::inst::andl_mi::new(dst, imm as u32).into(),
-            OperandSize::S64 => asm::inst::andq_mi_sxl::new(dst, imm).into(),
+            OperandSize::S32 => match i8::try_from(imm) {
+                Ok(imm8) => asm::inst::andl_mi_sxb::new(dst, imm8).into(),
+                Err(_) => asm::inst::andl_mi::new(dst, imm as u32).into(),
+            },
+            OperandSize::S64 => match i8::try_from(imm) {
+                Ok(imm8) => asm::inst::andq_mi_sxb::new(dst, imm8).into(),
+                Err(_) => asm::inst::andq_mi_sxl::new(dst, imm).into(),
+            },
             OperandSize::S128 => unimplemented!(),
         };
         self.emit(Inst::External { inst });
@@ -959,8 +971,14 @@ impl Assembler {
         let inst = match size {
             OperandSize::S8 => asm::inst::orb_mi::new(dst, u8::try_from(imm).unwrap()).into(),
             OperandSize::S16 => asm::inst::orw_mi::new(dst, u16::try_from(imm).unwrap()).into(),
-            OperandSize::S32 => asm::inst::orl_mi::new(dst, imm as u32).into(),
-            OperandSize::S64 => asm::inst::orq_mi_sxl::new(dst, imm).into(),
+            OperandSize::S32 => match i8::try_from(imm) {
+                Ok(imm8) => asm::inst::orl_mi_sxb::new(dst, imm8).into(),
+                Err(_) => asm::inst::orl_mi::new(dst, imm as u32).into(),
+            },
+            OperandSize::S64 => match i8::try_from(imm) {
+                Ok(imm8) => asm::inst::orq_mi_sxb::new(dst, imm8).into(),
+                Err(_) => asm::inst::orq_mi_sxl::new(dst, imm).into(),
+            },
             OperandSize::S128 => unimplemented!(),
         };
         self.emit(Inst::External { inst });
@@ -994,8 +1012,14 @@ impl Assembler {
         let inst = match size {
             OperandSize::S8 => asm::inst::xorb_mi::new(dst, u8::try_from(imm).unwrap()).into(),
             OperandSize::S16 => asm::inst::xorw_mi::new(dst, u16::try_from(imm).unwrap()).into(),
-            OperandSize::S32 => asm::inst::xorl_mi::new(dst, imm as u32).into(),
-            OperandSize::S64 => asm::inst::xorq_mi_sxl::new(dst, imm).into(),
+            OperandSize::S32 => match i8::try_from(imm) {
+                Ok(imm8) => asm::inst::xorl_mi_sxb::new(dst, imm8).into(),
+                Err(_) => asm::inst::xorl_mi::new(dst, imm as u32).into(),
+            },
+            OperandSize::S64 => match i8::try_from(imm) {
+                Ok(imm8) => asm::inst::xorq_mi_sxb::new(dst, imm8).into(),
+                Err(_) => asm::inst::xorq_mi_sxl::new(dst, imm).into(),
+            },
             OperandSize::S128 => unimplemented!(),
         };
         self.emit(Inst::External { inst });
@@ -1177,9 +1201,18 @@ impl Assembler {
         let src = dst.to_reg();
         let dst: WritableGpr = dst.to_reg().into();
         let inst = match size {
-            S16 => asm::inst::imulw_rmi::new(dst, src, u16::try_from(imm).unwrap()).into(),
-            S32 => asm::inst::imull_rmi::new(dst, src, imm as u32).into(),
-            S64 => asm::inst::imulq_rmi_sxl::new(dst, src, imm).into(),
+            S16 => match i8::try_from(imm) {
+                Ok(imm8) => asm::inst::imulw_rmi_sxb::new(dst, src, imm8).into(),
+                Err(_) => asm::inst::imulw_rmi::new(dst, src, u16::try_from(imm).unwrap()).into(),
+            },
+            S32 => match i8::try_from(imm) {
+                Ok(imm8) => asm::inst::imull_rmi_sxb::new(dst, src, imm8).into(),
+                Err(_) => asm::inst::imull_rmi::new(dst, src, imm as u32).into(),
+            },
+            S64 => match i8::try_from(imm) {
+                Ok(imm8) => asm::inst::imulq_rmi_sxb::new(dst, src, imm8).into(),
+                Err(_) => asm::inst::imulq_rmi_sxl::new(dst, src, imm).into(),
+            },
             S8 | S128 => unimplemented!(),
         };
         self.emit(Inst::External { inst });
@@ -1204,8 +1237,14 @@ impl Assembler {
         let inst = match size {
             OperandSize::S8 => asm::inst::addb_mi::new(dst, u8::try_from(imm).unwrap()).into(),
             OperandSize::S16 => asm::inst::addw_mi::new(dst, u16::try_from(imm).unwrap()).into(),
-            OperandSize::S32 => asm::inst::addl_mi::new(dst, imm as u32).into(),
-            OperandSize::S64 => asm::inst::addq_mi_sxl::new(dst, imm).into(),
+            OperandSize::S32 => match i8::try_from(imm) {
+                Ok(imm8) => asm::inst::addl_mi_sxb::new(dst, imm8).into(),
+                Err(_) => asm::inst::addl_mi::new(dst, imm as u32).into(),
+            },
+            OperandSize::S64 => match i8::try_from(imm) {
+                Ok(imm8) => asm::inst::addq_mi_sxb::new(dst, imm8).into(),
+                Err(_) => asm::inst::addq_mi_sxl::new(dst, imm).into(),
+            },
             OperandSize::S128 => unimplemented!(),
         };
         self.emit(Inst::External { inst });

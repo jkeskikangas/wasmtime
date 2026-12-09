@@ -1686,6 +1686,23 @@ where
     }
 
     fn visit_local_set(&mut self, index: u32) -> Self::Output {
+        // Materialize any references to the same local index that are in the
+        // value stack before overwriting the local slot.
+        if self.context.stack.contains_latent_local(index) {
+            self.context.spill(self.masm)?;
+        }
+        // Fast path: store integer constants directly to the local slot without
+        // allocating a register (popping a constant does not change SP).
+        if let Some(imm) = match self.context.stack.peek() {
+            Some(Val::I32(v)) => Some(RegImm::i32(*v)),
+            Some(Val::I64(v)) if i32::try_from(*v).is_ok() => Some(RegImm::i64(*v)),
+            _ => None,
+        } {
+            self.context.stack.pop();
+            let (ty, addr) = self.context.frame.get_local_address(index, self.masm)?;
+            self.masm.store(imm, addr, ty.try_into()?)?;
+            return Ok(());
+        }
         let src = self.emit_set_local(index)?;
         self.context.free_reg(src);
         Ok(())
