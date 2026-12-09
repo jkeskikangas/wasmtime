@@ -327,12 +327,16 @@ impl<'a> CodeGenContext<'a, Emission> {
             Val::F64(v) => masm.store(RegImm::f64(v.bits()), addr, size)?,
             Val::V128(v) => masm.store(RegImm::v128(v), addr, size)?,
             Val::Local(local) => {
-                let slot = self.frame.get_wasm_local(local.index);
-                let local_addr = masm.local_address(&slot)?;
-                masm.with_scratch::<IntScratch, _>(|masm, scratch| {
-                    masm.load(local_addr, scratch.writable(), size)?;
-                    masm.store(scratch.inner().into(), addr, size)
-                })?;
+                if let Some(pinned) = self.frame.pinned_reg(local.index) {
+                    masm.store(pinned.into(), addr, size)?;
+                } else {
+                    let slot = self.frame.get_wasm_local(local.index);
+                    let local_addr = masm.local_address(&slot)?;
+                    masm.with_scratch::<IntScratch, _>(|masm, scratch| {
+                        masm.load(local_addr, scratch.writable(), size)?;
+                        masm.store(scratch.inner().into(), addr, size)
+                    })?;
+                }
             }
             Val::Memory(_) => {
                 masm.with_scratch_for(ty, |masm, scratch| {
@@ -361,9 +365,13 @@ impl<'a> CodeGenContext<'a, Emission> {
             Val::F64(imm) => masm.mov(writable!(dst), RegImm::f64(imm.bits()), size),
             Val::V128(imm) => masm.mov(writable!(dst), RegImm::v128(*imm), size),
             Val::Local(local) => {
-                let slot = self.frame.get_wasm_local(local.index);
-                let addr = masm.local_address(&slot)?;
-                masm.load(addr, writable!(dst), size)
+                if let Some(pinned) = self.frame.pinned_reg(local.index) {
+                    masm.mov(writable!(dst), RegImm::reg(pinned), size)
+                } else {
+                    let slot = self.frame.get_wasm_local(local.index);
+                    let addr = masm.local_address(&slot)?;
+                    masm.load(addr, writable!(dst), size)
+                }
             }
             Val::Memory(mem) => {
                 let addr = masm.address_from_sp(mem.slot.offset)?;
@@ -458,8 +466,15 @@ impl<'a> CodeGenContext<'a, Emission> {
             return Ok(());
         }
 
-        if masm.supports_mem_operands() {
-            if let Some(Val::Local(local)) = self.stack.peek().copied() {
+        if let Some(Val::Local(local)) = self.stack.peek().copied() {
+            if let Some(pinned) = self.frame.pinned_reg(local.index) {
+                self.stack.pop();
+                let lhs = self.pop_to_reg(masm, None)?;
+                let dst = emit(masm, lhs.reg, pinned.into(), size)?;
+                self.stack.push(dst.into());
+                return Ok(());
+            }
+            if masm.supports_mem_operands() {
                 self.stack.pop();
                 let lhs = self.pop_to_reg(masm, None)?;
                 let slot = self.frame.get_wasm_local(local.index);
@@ -491,8 +506,14 @@ impl<'a> CodeGenContext<'a, Emission> {
                 return Ok(());
             }
 
-            if masm.supports_mem_operands() {
-                if let Some(Val::Local(local)) = self.stack.peek().copied() {
+            if let Some(Val::Local(local)) = self.stack.peek().copied() {
+                if let Some(pinned) = self.frame.pinned_reg(local.index) {
+                    self.stack.pop();
+                    let dst = emit(masm, rhs.reg, pinned.into(), size)?;
+                    self.stack.push(dst.into());
+                    return Ok(());
+                }
+                if masm.supports_mem_operands() {
                     self.stack.pop();
                     let slot = self.frame.get_wasm_local(local.index);
                     let addr = masm.local_address(slot)?;
@@ -538,8 +559,15 @@ impl<'a> CodeGenContext<'a, Emission> {
             return Ok(());
         }
 
-        if masm.supports_mem_operands() {
-            if let Some(Val::Local(local)) = self.stack.peek().copied() {
+        if let Some(Val::Local(local)) = self.stack.peek().copied() {
+            if let Some(pinned) = self.frame.pinned_reg(local.index) {
+                self.stack.pop();
+                let lhs = self.pop_to_reg(masm, None)?;
+                masm.cmp_with_set(writable!(lhs.reg), pinned.into(), kind, size)?;
+                self.stack.push(TypedReg::i32(lhs.reg).into());
+                return Ok(());
+            }
+            if masm.supports_mem_operands() {
                 self.stack.pop();
                 let lhs = self.pop_to_reg(masm, None)?;
                 let slot = self.frame.get_wasm_local(local.index);
@@ -569,8 +597,19 @@ impl<'a> CodeGenContext<'a, Emission> {
             return Ok(());
         }
 
-        if masm.supports_mem_operands() {
-            if let Some(Val::Local(local)) = self.stack.peek().copied() {
+        if let Some(Val::Local(local)) = self.stack.peek().copied() {
+            if let Some(pinned) = self.frame.pinned_reg(local.index) {
+                self.stack.pop();
+                masm.cmp_with_set(
+                    writable!(rhs.reg),
+                    pinned.into(),
+                    kind.swap_operands(),
+                    size,
+                )?;
+                self.stack.push(TypedReg::i32(rhs.reg).into());
+                return Ok(());
+            }
+            if masm.supports_mem_operands() {
                 self.stack.pop();
                 let slot = self.frame.get_wasm_local(local.index);
                 let addr = masm.local_address(slot)?;
@@ -1085,13 +1124,18 @@ impl<'a> CodeGenContext<'a, Emission> {
                 }
                 Val::Local(local) => {
                     let slot = frame.get_wasm_local(local.index);
-                    let addr = masm.local_address(&slot)?;
-                    masm.with_scratch_for(slot.ty, |masm, scratch| {
-                        masm.load(addr, scratch.writable(), slot.ty.try_into()?)?;
-                        let stack_slot = masm.push(scratch.inner(), slot.ty.try_into()?)?;
+                    if let Some(pinned) = frame.pinned_reg(local.index) {
+                        let stack_slot = masm.push(pinned, slot.ty.try_into()?)?;
                         *v = Val::mem(slot.ty, stack_slot);
-                        wasmtime_environ::error::Ok(())
-                    })?;
+                    } else {
+                        let addr = masm.local_address(&slot)?;
+                        masm.with_scratch_for(slot.ty, |masm, scratch| {
+                            masm.load(addr, scratch.writable(), slot.ty.try_into()?)?;
+                            let stack_slot = masm.push(scratch.inner(), slot.ty.try_into()?)?;
+                            *v = Val::mem(slot.ty, stack_slot);
+                            wasmtime_environ::error::Ok(())
+                        })?;
+                    }
                 }
                 _ => {}
             }
@@ -1235,6 +1279,9 @@ impl<'a> CodeGenContext<'a, Emission> {
         match rhs {
             PendingCmpRhs::RegImm(ri) => masm.branch(kind, lhs, ri, taken, size),
             PendingCmpRhs::Local(index) => {
+                if let Some(pinned) = self.frame.pinned_reg(index) {
+                    return masm.branch(kind, lhs, pinned.into(), taken, size);
+                }
                 let slot = self.frame.get_wasm_local(index);
                 let addr = masm.local_address(slot)?;
                 if !masm.branch_mem(kind, lhs, addr, taken, size)? {

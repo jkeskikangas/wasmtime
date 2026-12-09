@@ -2,6 +2,7 @@ use crate::frame::{DefinedLocals, Frame};
 use crate::isa::x64::masm::MacroAssembler as X64Masm;
 use crate::isa::{Builder, TargetIsa};
 use crate::masm::MacroAssembler;
+use crate::reg::Reg;
 use crate::regalloc::RegAlloc;
 use crate::stack::Stack;
 use crate::{
@@ -12,10 +13,15 @@ use crate::{
 use cranelift_codegen::settings::{self, Flags};
 use cranelift_codegen::{MachBufferFinalized, isa::x64::settings as x64_settings};
 use cranelift_codegen::{MachTextSectionBuilder, TextSectionBuilder};
+use smallvec::{SmallVec, smallvec};
 use target_lexicon::Triple;
-use wasmparser::{FuncValidator, FunctionBody, ValidatorResources};
+use wasmparser::{
+    BinaryReader, FuncValidator, FunctionBody, Operator, OperatorsReader, ValidatorResources,
+};
 use wasmtime_cranelift::CompiledFunction;
-use wasmtime_environ::{ModuleTranslation, ModuleTypesBuilder, Tunables, VMOffsets, WasmFuncType};
+use wasmtime_environ::{
+    ModuleTranslation, ModuleTypesBuilder, Tunables, VMOffsets, WasmFuncType, WasmValType,
+};
 
 use self::regs::{fpr_bit_set, gpr_bit_set};
 
@@ -116,8 +122,18 @@ impl TargetIsa for X64 {
         let type_converter = TypeConverter::new(env.translation, env.types);
         let defined_locals =
             DefinedLocals::new::<abi::X64ABI>(&type_converter, &mut body, validator)?;
-        let frame = Frame::new::<abi::X64ABI>(&abi_sig, &defined_locals)?;
-        let regalloc = RegAlloc::from(gpr_bit_set(), fpr_bit_set());
+        let mut frame = Frame::new::<abi::X64ABI>(&abi_sig, &defined_locals)?;
+        let mut gpr = gpr_bit_set();
+        let pinned = select_pinned_locals(
+            &frame,
+            body.clone(),
+            &[regs::rbx(), regs::r12(), regs::r13(), regs::r15()],
+        );
+        for &(_, reg, _) in &pinned {
+            gpr.reserve(reg);
+        }
+        frame.set_pinned_locals(pinned);
+        let regalloc = RegAlloc::from(gpr, fpr_bit_set());
         let codegen_context = CodeGenContext::new(regalloc, stack, frame, &vmoffsets);
         let codegen = CodeGen::new(
             tunables,
@@ -165,4 +181,113 @@ impl TargetIsa for X64 {
     fn page_size_align_log2(&self) -> u8 {
         12
     }
+}
+
+/// Fast single-pass frequency scan selecting up to `candidate_regs.len()` hot
+/// `i32`/`i64` Wasm locals to pin in dedicated GPRs for this function.
+fn select_pinned_locals(
+    frame: &Frame<crate::codegen::Prologue>,
+    body: BinaryReader<'_>,
+    candidate_regs: &[Reg],
+) -> SmallVec<[(u32, Reg, WasmValType); 4]> {
+    let num_locals = frame.wasm_locals_len();
+    if num_locals == 0 || candidate_regs.is_empty() {
+        return SmallVec::new();
+    }
+
+    let mut scores: SmallVec<[u32; 32]> = smallvec![0u32; num_locals];
+    let mut loop_stack: SmallVec<[bool; 32]> = SmallVec::new();
+    let mut loop_depth: u32 = 0;
+    let mut call_weight: u32 = 0;
+    let mut has_call = false;
+    let mut has_call_indirect = false;
+
+    let mut ops = OperatorsReader::new(body);
+    while !ops.eof() {
+        let Ok(op) = ops.read() else {
+            return SmallVec::new();
+        };
+        match op {
+            Operator::TryTable { .. } => return SmallVec::new(),
+            Operator::Loop { .. } => {
+                loop_stack.push(true);
+                loop_depth += 1;
+            }
+            Operator::Block { .. } | Operator::If { .. } => {
+                loop_stack.push(false);
+            }
+            Operator::End => {
+                if loop_stack.pop() == Some(true) {
+                    loop_depth = loop_depth.saturating_sub(1);
+                }
+            }
+            Operator::LocalGet { local_index }
+            | Operator::LocalSet { local_index }
+            | Operator::LocalTee { local_index } => {
+                if let Some(s) = scores.get_mut(local_index as usize) {
+                    *s = s.saturating_add(1u32 << loop_depth.min(4));
+                }
+            }
+            Operator::CallIndirect { .. } | Operator::ReturnCallIndirect { .. } => {
+                has_call_indirect = true;
+                call_weight = call_weight.saturating_add(1u32 << loop_depth.min(4));
+            }
+            Operator::Call { .. }
+            | Operator::ReturnCall { .. }
+            | Operator::MemoryGrow { .. }
+            | Operator::TableGrow { .. }
+            | Operator::TableGet { .. }
+            | Operator::MemoryCopy { .. }
+            | Operator::MemoryFill { .. }
+            | Operator::MemoryInit { .. }
+            | Operator::TableCopy { .. }
+            | Operator::TableFill { .. }
+            | Operator::TableInit { .. } => {
+                has_call = true;
+                call_weight = call_weight.saturating_add(1u32 << loop_depth.min(4));
+            }
+            _ => {}
+        }
+    }
+
+    // Reserve enough allocatable GPRs for worst-case call lowering:
+    // - `lower_funcref` needs up to 10 GPRs (6 arg regs + rax + 3 temps) -> max 2 pinned.
+    // - `lower_import` needs up to 9 GPRs (6 arg regs + rax + 2 temps) -> max 3 pinned.
+    // - Leaf functions need at most 8 GPRs -> max 4 pinned.
+    let max_pinned = if has_call_indirect {
+        2
+    } else if has_call {
+        3
+    } else {
+        4
+    }
+    .min(candidate_regs.len());
+
+    let min_score = call_weight.saturating_mul(2).saturating_add(1);
+    let mut top: SmallVec<[(u32, u32, WasmValType); 4]> = SmallVec::new();
+    for (idx, &score) in scores.iter().enumerate() {
+        if score <= min_score {
+            continue;
+        }
+        let ty = frame.get_wasm_local_prologue(idx as u32).ty;
+        if !matches!(ty, WasmValType::I32 | WasmValType::I64) {
+            continue;
+        }
+        if top.len() < max_pinned {
+            top.push((score, idx as u32, ty));
+        } else if let Some((min_pos, &(min_s, _, _))) =
+            top.iter().enumerate().min_by_key(|(_, e)| e.0)
+        {
+            if score > min_s {
+                top[min_pos] = (score, idx as u32, ty);
+            }
+        }
+    }
+    top.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+
+    let mut result = SmallVec::new();
+    for ((_, idx, ty), &reg) in top.into_iter().zip(candidate_regs.iter()) {
+        result.push((idx, reg, ty));
+    }
+    result
 }

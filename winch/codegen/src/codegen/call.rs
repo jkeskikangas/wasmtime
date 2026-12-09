@@ -136,6 +136,13 @@ impl FnCall {
 
         let sig = env.callee_sig::<M::ABI>(&callee)?;
         context.spill(masm)?;
+        // Save pinned local registers to their home frame slots before the call
+        // because Winch's calling convention has no callee-saved registers.
+        for &(index, reg, ty) in context.frame.pinned_locals() {
+            let slot = context.frame.get_wasm_local(index);
+            let addr = masm.local_address(slot)?;
+            masm.store(reg.into(), addr, ty.try_into()?)?;
+        }
         let ret_area = Self::make_ret_area(&sig, masm)?;
         let arg_stack_space = sig.params_stack_size();
         let reserved_stack = masm.call(
@@ -170,7 +177,15 @@ impl FnCall {
             ret_area,
             masm,
             context,
-        )
+        )?;
+        // Reload pinned local registers from their home frame slots after the
+        // call returns and stack cleanup has restored SP.
+        for &(index, reg, ty) in context.frame.pinned_locals() {
+            let slot = context.frame.get_wasm_local(index);
+            let addr = masm.local_address(slot)?;
+            masm.load(addr, writable!(reg), ty.try_into()?)?;
+        }
+        Ok(())
     }
 
     /// Emit a tail call which replaces the current frame.

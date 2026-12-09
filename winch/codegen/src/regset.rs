@@ -71,6 +71,17 @@ impl RegBitSet {
             max,
         }
     }
+
+    /// Permanently removes `reg` from the allocatable set and marks it as
+    /// non-allocatable (e.g. for a pinned local register).
+    pub fn reserve(&mut self, reg: Reg) {
+        debug_assert_eq!(self.class, reg.class());
+        let index = reg.hw_enc();
+        debug_assert!(index < self.max);
+        let bit = 1u64 << index;
+        self.allocatable &= !bit;
+        self.non_allocatable |= bit;
+    }
 }
 
 impl RegSet {

@@ -197,6 +197,27 @@ where
         let defined_locals_range = &self.context.frame.defined_locals_range;
         self.masm.zero_mem_range(defined_locals_range.as_range())?;
 
+        // Initialize pinned local registers (load parameters from their frame
+        // slots; zero-initialize defined locals).
+        let num_params = self.context.frame.num_wasm_params();
+        let pinned: SmallVec<[(u32, Reg, WasmValType); 4]> =
+            self.context.frame.pinned_locals().iter().copied().collect();
+        for (index, reg, ty) in pinned {
+            let size: OperandSize = ty.try_into()?;
+            if index < num_params {
+                let slot = self.context.frame.get_wasm_local_prologue(index);
+                let addr = self.masm.local_address(slot)?;
+                self.masm.load(addr, writable!(reg), size)?;
+            } else {
+                let zero = match ty {
+                    WasmValType::I32 => RegImm::i32(0),
+                    WasmValType::I64 => RegImm::i64(0),
+                    _ => unreachable!(),
+                };
+                self.masm.mov(writable!(reg), zero, size)?;
+            }
+        }
+
         // Save the results base parameter register into its slot.
 
         if self.sig.params.has_retptr() {
@@ -758,6 +779,12 @@ where
             self.context.spill(self.masm)?;
         }
         let src = self.context.pop_to_reg(self.masm, None)?;
+        if let Some(pinned) = self.context.frame.pinned_reg(index) {
+            let ty = self.context.frame.get_wasm_local(index).ty;
+            self.masm
+                .mov(writable!(pinned), RegImm::reg(src.reg), ty.try_into()?)?;
+            return Ok(src);
+        }
         // Need to get address of local after `pop_to_reg` since `pop_to_reg`
         // will pop the machine stack causing an incorrect address to be
         // calculated.

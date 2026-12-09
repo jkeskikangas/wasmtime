@@ -2,6 +2,7 @@ use crate::{
     Result,
     abi::{ABI, ABIOperand, ABISig, LocalSlot, align_to},
     codegen::{CodeGenPhase, Emission, Prologue},
+    isa::reg::Reg,
     masm::{MacroAssembler, SPOffset},
     stack::needs_stack_map,
 };
@@ -99,6 +100,13 @@ pub(crate) struct Frame<P: CodeGenPhase> {
     /// Frame offsets of SP-addressed locals that stack maps must cover,
     /// precomputed so that call sites don't scan every local.
     gc_ref_local_offsets: SmallVec<[SPOffset; 4]>,
+
+    /// Number of WebAssembly parameter locals (at indices `0..num_wasm_params`).
+    num_wasm_params: u32,
+
+    /// Hot `i32`/`i64` WebAssembly locals pinned to dedicated GPRs for the
+    /// duration of this function (saved/reloaded around calls).
+    pinned_locals: SmallVec<[(u32, Reg, WasmValType); 4]>,
 }
 
 impl Frame<Prologue> {
@@ -106,6 +114,7 @@ impl Frame<Prologue> {
     pub fn new<A: ABI>(sig: &ABISig, defined_locals: &DefinedLocals) -> Result<Frame<Prologue>> {
         let (special_locals, mut wasm_locals, mut gc_ref_local_offsets, defined_locals_start) =
             Self::compute_arg_slots::<A>(sig)?;
+        let num_wasm_params = wasm_locals.len() as u32;
 
         // The defined locals have a zero-based offset by default
         // so we need to add the defined locals start to the offset.
@@ -164,7 +173,34 @@ impl Frame<Prologue> {
             results_base_slot,
             marker: PhantomData,
             gc_ref_local_offsets,
+            num_wasm_params,
+            pinned_locals: SmallVec::new(),
         })
+    }
+
+    /// Number of WebAssembly locals (parameters + defined locals).
+    pub fn wasm_locals_len(&self) -> usize {
+        self.wasm_locals.len()
+    }
+
+    /// Get the [`LocalSlot`] for a WebAssembly local during the prologue phase.
+    pub fn get_wasm_local_prologue(&self, index: u32) -> &LocalSlot {
+        &self.wasm_locals[index as usize]
+    }
+
+    /// Number of WebAssembly parameter locals.
+    pub fn num_wasm_params(&self) -> u32 {
+        self.num_wasm_params
+    }
+
+    /// Set the hot locals pinned to dedicated GPRs.
+    pub fn set_pinned_locals(&mut self, pinned: SmallVec<[(u32, Reg, WasmValType); 4]>) {
+        self.pinned_locals = pinned;
+    }
+
+    /// Returns the list of pinned `(local_index, reg, ty)` entries.
+    pub fn pinned_locals(&self) -> &[(u32, Reg, WasmValType)] {
+        &self.pinned_locals
     }
 
     /// Returns an iterator over all the [`LocalSlot`]s in the frame, including
@@ -183,6 +219,8 @@ impl Frame<Prologue> {
             results_base_slot: self.results_base_slot,
             marker: PhantomData,
             gc_ref_local_offsets: self.gc_ref_local_offsets,
+            num_wasm_params: self.num_wasm_params,
+            pinned_locals: self.pinned_locals,
         }
     }
 
@@ -291,6 +329,23 @@ impl Frame<Emission> {
         self.wasm_locals
             .get(index as usize)
             .unwrap_or_else(|| panic!(" Expected WebAssembly local at slot: {index}"))
+    }
+
+    /// If `index` is pinned to a dedicated GPR, returns that register.
+    #[inline]
+    pub fn pinned_reg(&self, index: u32) -> Option<Reg> {
+        for &(local_idx, reg, _) in &self.pinned_locals {
+            if local_idx == index {
+                return Some(reg);
+            }
+        }
+        None
+    }
+
+    /// Returns all pinned `(local_index, reg, ty)` entries.
+    #[inline]
+    pub fn pinned_locals(&self) -> &[(u32, Reg, WasmValType)] {
+        &self.pinned_locals
     }
 
     /// Get the [`LocalSlot`] for a special local.

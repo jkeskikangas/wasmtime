@@ -1722,6 +1722,23 @@ where
         if self.context.stack.contains_latent_local(index) {
             self.context.spill(self.masm)?;
         }
+        if let Some(pinned) = self.context.frame.pinned_reg(index) {
+            let val = self.context.stack.pop().expect("a value at stack top");
+            let size: OperandSize = val.ty().try_into()?;
+            match val {
+                Val::Memory(_) => {
+                    self.masm.pop(writable!(pinned), size)?;
+                }
+                Val::Local(other) if other.index == index => {}
+                _ => {
+                    self.context.move_val_to_reg(&val, pinned, self.masm)?;
+                    if let Val::Reg(tr) = val {
+                        self.context.free_reg(tr);
+                    }
+                }
+            }
+            return Ok(());
+        }
         // Fast path: store integer constants directly to the local slot without
         // allocating a register (popping a constant does not change SP).
         if let Some(imm) = match self.context.stack.peek() {
@@ -2286,6 +2303,12 @@ where
     }
 
     fn visit_local_tee(&mut self, index: u32) -> Self::Output {
+        if self.context.frame.pinned_reg(index).is_some() {
+            let ty = self.context.frame.get_wasm_local(index).ty;
+            self.visit_local_set(index)?;
+            self.context.stack.push(Val::local(index, ty));
+            return Ok(());
+        }
         let typed_reg = self.emit_set_local(index)?;
         self.context.stack.push(typed_reg.into());
 
