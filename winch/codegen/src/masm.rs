@@ -289,6 +289,42 @@ pub(crate) enum IntCmpKind {
     GeU,
 }
 
+impl IntCmpKind {
+    /// Returns the logical negation of this comparison kind.
+    pub(crate) fn invert(self) -> Self {
+        use IntCmpKind::*;
+        match self {
+            Eq => Ne,
+            Ne => Eq,
+            LtS => GeS,
+            GeS => LtS,
+            LtU => GeU,
+            GeU => LtU,
+            GtS => LeS,
+            LeS => GtS,
+            GtU => LeU,
+            LeU => GtU,
+        }
+    }
+
+    /// Returns the comparison kind with swapped operands (`a op b` == `b swapped a`).
+    pub(crate) fn swap_operands(self) -> Self {
+        use IntCmpKind::*;
+        match self {
+            Eq => Eq,
+            Ne => Ne,
+            LtS => GtS,
+            GtS => LtS,
+            LtU => GtU,
+            GtU => LtU,
+            LeS => GeS,
+            GeS => LeS,
+            LeU => GeU,
+            GeU => LeU,
+        }
+    }
+}
+
 /// Kinds of float binary comparison in WebAssembly. The [`MacroAssembler`]
 /// implementation for each ISA is responsible for emitting the correct
 /// sequence of instructions when lowering code.

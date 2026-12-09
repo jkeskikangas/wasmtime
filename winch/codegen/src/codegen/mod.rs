@@ -421,6 +421,14 @@ where
         let mut ops = OperatorsReader::new(body);
         while !ops.eof() {
             let offset = ops.original_position();
+            // All i32/i64 comparison operators (0x45..=0x5a) are single-byte
+            // opcodes with no immediates. Peek the following opcode byte to
+            // fuse with `if` (0x04) or `br_if` (0x0d).
+            let mut peek = ops.get_binary_reader();
+            self.context.next_op_is_branch = self.context.reachable
+                && peek.bytes_remaining() >= 2
+                && matches!(peek.read_u8(), Ok(0x45..=0x5a))
+                && matches!(peek.read_u8(), Ok(0x04 | 0x0d));
             ops.visit_operator(&mut ValidateThenVisit(
                 validator.simd_visitor(offset),
                 self,

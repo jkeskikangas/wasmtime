@@ -491,24 +491,35 @@ impl ControlStackFrame {
 
         match *self {
             If { cont, .. } => {
-                // Pop the condition value.
-                // Because in the case of Self::If, Self::init, will top the
+                // Pop the condition value (or fused comparison operands).
+                // Because in the case of Self::If, Self::init will top the
                 // branch params, we exclude any result registers from being
                 // used as the branch test.
-                let top = context.without::<Result<TypedReg>, _, _>(
-                    self.params::<M>()?.regs(),
-                    masm,
-                    |cx, masm| cx.pop_to_reg(masm, None),
-                )??;
-                self.init(masm, context)?;
-                masm.branch(
-                    IntCmpKind::Eq,
-                    top.reg,
-                    top.reg.into(),
-                    cont,
-                    OperandSize::S32,
-                )?;
-                context.free_reg(top);
+                if let Some(cmp) = context.pending_cmp.take() {
+                    let (kind, lhs, rhs) =
+                        context.pop_pending_cmp_operands(masm, self.params::<M>()?.regs(), cmp)?;
+                    self.init(masm, context)?;
+                    masm.branch(kind.invert(), lhs.reg, rhs, cont, cmp.size)?;
+                    context.free_reg(lhs);
+                    if let RegImm::Reg(r) = rhs {
+                        context.free_reg(r);
+                    }
+                } else {
+                    let top = context.without::<Result<TypedReg>, _, _>(
+                        self.params::<M>()?.regs(),
+                        masm,
+                        |cx, masm| cx.pop_to_reg(masm, None),
+                    )??;
+                    self.init(masm, context)?;
+                    masm.branch(
+                        IntCmpKind::Eq,
+                        top.reg,
+                        top.reg.into(),
+                        cont,
+                        OperandSize::S32,
+                    )?;
+                    context.free_reg(top);
+                }
                 Ok(())
             }
             Block { .. } => self.init(masm, context),

@@ -7,7 +7,7 @@
 use crate::abi::RetArea;
 use crate::codegen::{
     Callee, CatchInfo, CodeGen, CodeGenError, ConditionalBranch, ControlStackFrame, Emission,
-    FnCall, TryTableInfo, TypeConverter, UnconditionalBranch, control_index,
+    FnCall, PendingCmp, TryTableInfo, TypeConverter, UnconditionalBranch, control_index,
 };
 use crate::masm::{
     AtomicWaitKind, DivKind, Extend, ExtractLaneKind, FloatCmpKind, IntCmpKind, LoadKind,
@@ -1356,6 +1356,15 @@ where
     fn visit_i32_eqz(&mut self) -> Self::Output {
         use OperandSize::*;
 
+        if self.context.next_op_is_branch {
+            self.context.pending_cmp = Some(PendingCmp {
+                kind: IntCmpKind::Eq,
+                size: S32,
+                is_eqz: true,
+            });
+            return Ok(());
+        }
+
         self.context.unop(self.masm, |masm, reg| {
             masm.cmp_with_set(writable!(reg), RegImm::i32(0), IntCmpKind::Eq, S32)?;
             Ok(TypedReg::i32(reg))
@@ -1364,6 +1373,15 @@ where
 
     fn visit_i64_eqz(&mut self) -> Self::Output {
         use OperandSize::*;
+
+        if self.context.next_op_is_branch {
+            self.context.pending_cmp = Some(PendingCmp {
+                kind: IntCmpKind::Eq,
+                size: S64,
+                is_eqz: true,
+            });
+            return Ok(());
+        }
 
         self.context.unop(self.masm, |masm, reg| {
             masm.cmp_with_set(writable!(reg), RegImm::i64(0), IntCmpKind::Eq, S64)?;
@@ -2050,12 +2068,28 @@ where
         let frame = &mut self.control_frames[index];
         frame.set_as_target();
 
-        let top = {
-            let top = self.context.without::<Result<TypedReg>, M, _>(
-                frame.results::<M>()?.regs(),
-                self.masm,
-                |ctx, masm| ctx.pop_to_reg(masm, None),
-            )??;
+        let pending_cmp = self.context.pending_cmp.take();
+        let (cmp_kind, cmp_size, lhs, rhs) = {
+            let operands = if let Some(cmp) = pending_cmp {
+                let (kind, lhs, rhs) = self.context.pop_pending_cmp_operands(
+                    self.masm,
+                    frame.results::<M>()?.regs(),
+                    cmp,
+                )?;
+                (kind, cmp.size, lhs, rhs)
+            } else {
+                let top = self.context.without::<Result<TypedReg>, M, _>(
+                    frame.results::<M>()?.regs(),
+                    self.masm,
+                    |ctx, masm| ctx.pop_to_reg(masm, None),
+                )??;
+                (
+                    IntCmpKind::Ne,
+                    OperandSize::S32,
+                    top,
+                    RegImm::reg(top.reg),
+                )
+            };
             // Explicitly save any live registers and locals before setting up
             // the branch state.
             // In some cases, calculating the `top` value above, will result in
@@ -2081,21 +2115,25 @@ where
                     }
                 },
             )?;
-            top
+            operands
         };
 
         // Emit instructions to balance the machine stack.
         let current_sp_offset = self.masm.sp_offset()?;
         let unbalanced = frame.unbalanced(self.masm)?;
         let (label, cmp) = if unbalanced {
-            (self.masm.get_label()?, IntCmpKind::Eq)
+            (self.masm.get_label()?, cmp_kind.invert())
         } else {
-            (*frame.label(), IntCmpKind::Ne)
+            (*frame.label(), cmp_kind)
         };
 
-        self.masm
-            .branch(cmp, top.reg, top.reg.into(), label, OperandSize::S32)?;
-        self.context.free_reg(top);
+        self.masm.branch(cmp, lhs.reg, rhs, label, cmp_size)?;
+        self.context.free_reg(lhs);
+        if pending_cmp.is_some() {
+            if let RegImm::Reg(r) = rhs {
+                self.context.free_reg(r);
+            }
+        }
 
         if unbalanced {
             self.context
@@ -4767,6 +4805,14 @@ where
     M: MacroAssembler,
 {
     fn cmp_i32s(&mut self, kind: IntCmpKind) -> Result<()> {
+        if self.context.next_op_is_branch {
+            self.context.pending_cmp = Some(PendingCmp {
+                kind,
+                size: OperandSize::S32,
+                is_eqz: false,
+            });
+            return Ok(());
+        }
         self.context.i32_binop(self.masm, |masm, dst, src, size| {
             masm.cmp_with_set(writable!(dst), src, kind, size)?;
             Ok(TypedReg::i32(dst))
@@ -4774,6 +4820,14 @@ where
     }
 
     fn cmp_i64s(&mut self, kind: IntCmpKind) -> Result<()> {
+        if self.context.next_op_is_branch {
+            self.context.pending_cmp = Some(PendingCmp {
+                kind,
+                size: OperandSize::S64,
+                is_eqz: false,
+            });
+            return Ok(());
+        }
         self.context
             .i64_binop(self.masm, move |masm, dst, src, size| {
                 masm.cmp_with_set(writable!(dst), src, kind, size)?;

@@ -10,8 +10,8 @@ use crate::{
     frame::Frame,
     isa::reg::RegClass,
     masm::{
-        ExtractLaneKind, Imm, IntScratch, MacroAssembler, MemMoveDirection, OperandSize, RegImm,
-        ReplaceLaneKind, SPOffset, ShiftKind, StackSlot,
+        ExtractLaneKind, Imm, IntCmpKind, IntScratch, MacroAssembler, MemMoveDirection,
+        OperandSize, RegImm, ReplaceLaneKind, SPOffset, ShiftKind, StackSlot,
     },
     reg::{Reg, WritableReg, writable},
     regalloc::RegAlloc,
@@ -20,6 +20,18 @@ use crate::{
 use smallvec::SmallVec;
 use wasmparser::{Ieee32, Ieee64};
 use wasmtime_environ::{VMOffsets, WasmHeapType, WasmValType};
+
+/// A deferred integer comparison that will be fused with an immediately
+/// following `if` or `br_if` instruction.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct PendingCmp {
+    /// Comparison condition.
+    pub kind: IntCmpKind,
+    /// Operand width (`S32` or `S64`).
+    pub size: OperandSize,
+    /// Whether this comparison is a unary `eqz` (comparing against 0).
+    pub is_eqz: bool,
+}
 
 /// The code generation context.
 /// The code generation context is made up of three
@@ -49,6 +61,11 @@ pub(crate) struct CodeGenContext<'a, P: CodeGenPhase> {
     pub vmoffsets: &'a VMOffsets<u8>,
     /// The exception handlers currently in scope.
     pub exception_handlers: HandlerState,
+    /// Whether the next Wasm operator is a conditional branch (`if` or `br_if`)
+    /// that can fuse with the current integer comparison.
+    pub next_op_is_branch: bool,
+    /// Deferred comparison waiting to be consumed by `if` or `br_if`.
+    pub pending_cmp: Option<PendingCmp>,
 }
 
 impl<'a> CodeGenContext<'a, Emission> {
@@ -128,6 +145,8 @@ impl<'a> CodeGenContext<'a, Prologue> {
             reachable: true,
             vmoffsets,
             exception_handlers: Default::default(),
+            next_op_is_branch: false,
+            pending_cmp: None,
         }
     }
 
@@ -140,6 +159,8 @@ impl<'a> CodeGenContext<'a, Prologue> {
             vmoffsets: self.vmoffsets,
             frame: self.frame.for_emission(),
             exception_handlers: self.exception_handlers,
+            next_op_is_branch: false,
+            pending_cmp: None,
         }
     }
 }
@@ -963,5 +984,49 @@ impl<'a> CodeGenContext<'a, Emission> {
         let reg = self.pop_to_reg(masm, None)?;
         self.free_reg(reg.reg);
         Ok(())
+    }
+
+    /// Pops operands for a deferred comparison (`PendingCmp`) while keeping
+    /// `excluded_regs` unallocatable so subsequent branch setup can use them.
+    pub fn pop_pending_cmp_operands<'r, M: MacroAssembler>(
+        &mut self,
+        masm: &mut M,
+        excluded_regs: impl IntoIterator<Item = &'r Reg> + Copy,
+        cmp: PendingCmp,
+    ) -> Result<(IntCmpKind, TypedReg, RegImm)> {
+        self.without(excluded_regs, masm, |cx, masm| {
+            if cmp.is_eqz {
+                let lhs = cx.pop_to_reg(masm, None)?;
+                let rhs = match cmp.size {
+                    OperandSize::S32 => RegImm::i32(0),
+                    OperandSize::S64 => RegImm::i64(0),
+                    _ => unreachable!(),
+                };
+                return Ok((cmp.kind, lhs, rhs));
+            }
+
+            let rhs_imm = match cmp.size {
+                OperandSize::S32 => cx.pop_i32_const().map(RegImm::i32),
+                OperandSize::S64 => cx.pop_i64_const().map(RegImm::i64),
+                _ => unreachable!(),
+            };
+            if let Some(imm) = rhs_imm {
+                let lhs = cx.pop_to_reg(masm, None)?;
+                return Ok((cmp.kind, lhs, imm));
+            }
+
+            let rhs = cx.pop_to_reg(masm, None)?;
+            let lhs_imm = match cmp.size {
+                OperandSize::S32 => cx.pop_i32_const().map(RegImm::i32),
+                OperandSize::S64 => cx.pop_i64_const().map(RegImm::i64),
+                _ => unreachable!(),
+            };
+            if let Some(imm) = lhs_imm {
+                return Ok((cmp.kind.swap_operands(), rhs, imm));
+            }
+
+            let lhs = cx.pop_to_reg(masm, None)?;
+            Ok((cmp.kind, lhs, RegImm::reg(rhs.reg)))
+        })?
     }
 }
