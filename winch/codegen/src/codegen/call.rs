@@ -135,7 +135,7 @@ impl FnCall {
         let (kind, callee_context) = Self::lower(env, context.vmoffsets, &callee, context, masm)?;
 
         let sig = env.callee_sig::<M::ABI>(&callee)?;
-        context.spill(masm)?;
+        context.spill_for_call(masm, sig, callee_context.len())?;
         // Save pinned local registers to their home frame slots before the call
         // because Winch's calling convention has no callee-saved registers.
         for &(index, reg, ty) in context.frame.pinned_locals() {
@@ -604,13 +604,17 @@ impl FnCall {
         let mut stack_consumed = 0;
         context.drop_last(
             sig.params.len_without_retptr() - callee_context.len(),
-            |_regalloc, v| {
-                ensure!(
-                    v.is_mem() || v.is_const(),
-                    CodeGenError::unexpected_value_in_value_stack()
-                );
-                if let Val::Memory(mem) = v {
-                    stack_consumed += mem.slot.size;
+            |regalloc, v| {
+                match v {
+                    Val::Memory(mem) => {
+                        stack_consumed += mem.slot.size;
+                    }
+                    Val::Reg(tr) => {
+                        regalloc.free(tr.reg);
+                    }
+                    Val::Local(_) => {}
+                    v if v.is_const() => {}
+                    _ => crate::bail!(CodeGenError::unexpected_value_in_value_stack()),
                 }
                 Ok(())
             },

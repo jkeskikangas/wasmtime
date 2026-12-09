@@ -358,7 +358,13 @@ impl<'a> CodeGenContext<'a, Emission> {
     ) -> Result<()> {
         let size: OperandSize = src.ty().try_into()?;
         match src {
-            Val::Reg(tr) => masm.mov(writable!(dst), RegImm::reg(tr.reg), size),
+            Val::Reg(tr) => {
+                if tr.reg == dst {
+                    Ok(())
+                } else {
+                    masm.mov(writable!(dst), RegImm::reg(tr.reg), size)
+                }
+            }
             Val::I32(imm) => masm.mov(writable!(dst), RegImm::i32(*imm), size),
             Val::I64(imm) => masm.mov(writable!(dst), RegImm::i64(*imm), size),
             Val::F32(imm) => masm.mov(writable!(dst), RegImm::f32(imm.bits()), size),
@@ -934,6 +940,55 @@ impl<'a> CodeGenContext<'a, Emission> {
         Self::spill_impl(&mut self.stack, &mut self.regalloc, &self.frame, masm)
     }
 
+    /// Spill the value stack before a call, avoiding unnecessary spills of
+    /// non-GC-ref call arguments (`Val::Local` and non-clobbered `Val::Reg`)
+    /// that `FnCall::assign` can load directly into ABI argument locations.
+    pub fn spill_for_call<M: MacroAssembler>(
+        &mut self,
+        masm: &mut M,
+        sig: &crate::abi::ABISig,
+        context_arg_count: usize,
+    ) -> Result<()> {
+        let arg_count = sig.params.len_without_retptr() - context_arg_count;
+        let len = self.stack.len();
+        let arg_start = len.saturating_sub(arg_count);
+
+        // Spill everything below the call arguments unconditionally.
+        for v in &mut self.stack.inner_mut()[..arg_start] {
+            Self::spill_val(v, &mut self.regalloc, &self.frame, masm)?;
+        }
+
+        // Track ABI registers already written by earlier arguments (starting
+        // with the context args, e.g. callee/caller vmctx).
+        let mut written_regs: SmallVec<[Reg; 16]> = SmallVec::new();
+        for op in sig.params_without_retptr().iter().take(context_arg_count) {
+            if let ABIOperand::Reg { reg, .. } = op {
+                written_regs.push(*reg);
+            }
+        }
+
+        // For the call arguments themselves, keep non-GC-ref `Val::Local` and
+        // non-clobbered `Val::Reg` in place so `FnCall::assign` loads them
+        // directly without pushing to and popping from the machine stack.
+        let arg_operands = &sig.params_without_retptr()[context_arg_count..];
+        let stack_slice = &mut self.stack.inner_mut()[arg_start..];
+        for (op, v) in arg_operands.iter().zip(stack_slice.iter_mut()) {
+            let keep = match *v {
+                Val::Local(_) if !v.needs_stack_map() => true,
+                Val::Reg(tr) if !v.needs_stack_map() && !written_regs.contains(&tr.reg) => true,
+                _ => false,
+            };
+            if !keep {
+                Self::spill_val(v, &mut self.regalloc, &self.frame, masm)?;
+            }
+            if let ABIOperand::Reg { reg, .. } = op {
+                written_regs.push(*reg);
+            }
+        }
+
+        Ok(())
+    }
+
     /// Prepares the compiler to branch to the given destination
     /// frame.
     ///  This process involves:
@@ -1116,31 +1171,41 @@ impl<'a> CodeGenContext<'a, Emission> {
         masm: &mut M,
     ) -> Result<()> {
         for v in stack.inner_mut() {
-            match v {
-                Val::Reg(r) => {
-                    let slot = masm.push(r.reg, r.ty.try_into()?)?;
-                    regalloc.free(r.reg);
-                    *v = Val::mem(r.ty, slot);
-                }
-                Val::Local(local) => {
-                    let slot = frame.get_wasm_local(local.index);
-                    if let Some(pinned) = frame.pinned_reg(local.index) {
-                        let stack_slot = masm.push(pinned, slot.ty.try_into()?)?;
-                        *v = Val::mem(slot.ty, stack_slot);
-                    } else {
-                        let addr = masm.local_address(&slot)?;
-                        masm.with_scratch_for(slot.ty, |masm, scratch| {
-                            masm.load(addr, scratch.writable(), slot.ty.try_into()?)?;
-                            let stack_slot = masm.push(scratch.inner(), slot.ty.try_into()?)?;
-                            *v = Val::mem(slot.ty, stack_slot);
-                            wasmtime_environ::error::Ok(())
-                        })?;
-                    }
-                }
-                _ => {}
-            }
+            Self::spill_val(v, regalloc, frame, masm)?;
         }
 
+        Ok(())
+    }
+
+    fn spill_val<M: MacroAssembler>(
+        v: &mut Val,
+        regalloc: &mut RegAlloc,
+        frame: &Frame<Emission>,
+        masm: &mut M,
+    ) -> Result<()> {
+        match v {
+            Val::Reg(r) => {
+                let slot = masm.push(r.reg, r.ty.try_into()?)?;
+                regalloc.free(r.reg);
+                *v = Val::mem(r.ty, slot);
+            }
+            Val::Local(local) => {
+                let slot = frame.get_wasm_local(local.index);
+                if let Some(pinned) = frame.pinned_reg(local.index) {
+                    let stack_slot = masm.push(pinned, slot.ty.try_into()?)?;
+                    *v = Val::mem(slot.ty, stack_slot);
+                } else {
+                    let addr = masm.local_address(&slot)?;
+                    masm.with_scratch_for(slot.ty, |masm, scratch| {
+                        masm.load(addr, scratch.writable(), slot.ty.try_into()?)?;
+                        let stack_slot = masm.push(scratch.inner(), slot.ty.try_into()?)?;
+                        *v = Val::mem(slot.ty, stack_slot);
+                        wasmtime_environ::error::Ok(())
+                    })?;
+                }
+            }
+            _ => {}
+        }
         Ok(())
     }
 
