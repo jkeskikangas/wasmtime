@@ -1385,6 +1385,134 @@ impl Masm for MacroAssembler {
         Ok(())
     }
 
+    fn zero_mem_range(&mut self, mem: &std::ops::Range<u32>) -> Result<()> {
+        let word_size = <Self::ABI as ABI>::word_bytes() as u32;
+        if mem.is_empty() {
+            return Ok(());
+        }
+
+        let start = if mem.start % word_size == 0 {
+            mem.start
+        } else {
+            assert!(mem.start % 4 == 0);
+            let start = align_to(mem.start, word_size);
+            let addr = self.local_address(&LocalSlot::i32(start))?;
+            self.store(RegImm::i32(0), addr, OperandSize::S32)?;
+            start
+        };
+
+        let end = align_to(mem.end, word_size);
+        let slots = (end - start) / word_size;
+        if slots == 0 {
+            return Ok(());
+        }
+
+        if slots == 1 {
+            let slot = LocalSlot::i64(start + word_size);
+            let addr = self.local_address(&slot)?;
+            self.store(RegImm::i64(0), addr, OperandSize::S64)?;
+            return Ok(());
+        }
+
+        if slots <= 3 {
+            self.with_scratch::<IntScratch, _>(|masm, scratch| {
+                masm.zero(scratch.writable())?;
+                let zero = RegImm::reg(scratch.inner());
+                for step in (start..end).step_by(word_size as usize) {
+                    let slot = LocalSlot::i64(step + word_size);
+                    let addr = masm.local_address(&slot)?;
+                    masm.store(zero, addr, OperandSize::S64)?;
+                }
+                wasmtime_environ::error::Ok(())
+            })?;
+            return Ok(());
+        }
+
+        // For 4..=12 slots (32..=96 bytes), unroll 16-byte XMM stores (half the
+        // instruction count and code size of 8-byte GPR stores, with no loop
+        // overhead). For > 12 slots, emit a compact 32-byte-per-iteration XMM
+        // loop. `zero_mem_range` runs in the prologue after spilling register
+        // arguments; `rax` is never an argument or retptr register on SysV or
+        // Windows fastcall.
+        let base_addr = self.local_address(&LocalSlot::i64(end))?;
+        let total_bytes = end - start;
+        let has_odd_tail = (slots % 2) != 0;
+
+        if slots <= 12 {
+            let pairs = slots / 2;
+            self.with_scratch::<FloatScratch, _>(|masm, zero_xmm| {
+                masm.asm
+                    .xmm_xor_rr(zero_xmm.inner(), zero_xmm.writable(), OperandSize::S32);
+                for i in 0..pairs {
+                    let slot = LocalSlot::i64(end - i * 16);
+                    let addr = masm.local_address(&slot)?;
+                    masm.asm
+                        .xmm_mov_rm(zero_xmm.inner(), &addr, OperandSize::S128, TRUSTED_FLAGS);
+                }
+                if has_odd_tail {
+                    let slot = LocalSlot::i64(start + word_size);
+                    let addr = masm.local_address(&slot)?;
+                    masm.asm
+                        .xmm_mov_rm(zero_xmm.inner(), &addr, OperandSize::S64, TRUSTED_FLAGS);
+                }
+                wasmtime_environ::error::Ok(())
+            })?;
+            return Ok(());
+        }
+
+        let chunks32 = slots / 4;
+        let rem_bytes = total_bytes - chunks32 * 32;
+
+        self.with_scratch::<IntScratch, _>(|masm, ptr| {
+            masm.with_scratch::<FloatScratch, _>(|masm, zero_xmm| {
+                masm.asm.lea(&base_addr, ptr.writable(), OperandSize::S64);
+                masm.asm
+                    .xmm_xor_rr(zero_xmm.inner(), zero_xmm.writable(), OperandSize::S32);
+
+                if rem_bytes >= 16 {
+                    masm.asm.xmm_mov_rm(
+                        zero_xmm.inner(),
+                        &Address::offset(ptr.inner(), chunks32 * 32),
+                        OperandSize::S128,
+                        TRUSTED_FLAGS,
+                    );
+                }
+                if has_odd_tail {
+                    masm.asm.xmm_mov_rm(
+                        zero_xmm.inner(),
+                        &Address::offset(ptr.inner(), total_bytes - word_size),
+                        OperandSize::S64,
+                        TRUSTED_FLAGS,
+                    );
+                }
+
+                masm.asm
+                    .mov_ir(chunks32 as u64, writable!(regs::rax()), OperandSize::S32);
+                let loop_label = masm.get_label()?;
+                masm.bind(loop_label)?;
+                masm.asm.xmm_mov_rm(
+                    zero_xmm.inner(),
+                    &Address::offset(ptr.inner(), 0),
+                    OperandSize::S128,
+                    TRUSTED_FLAGS,
+                );
+                masm.asm.xmm_mov_rm(
+                    zero_xmm.inner(),
+                    &Address::offset(ptr.inner(), 16),
+                    OperandSize::S128,
+                    TRUSTED_FLAGS,
+                );
+                masm.asm.add_ir(32, ptr.writable(), OperandSize::S64);
+                masm.asm
+                    .sub_ir(1, writable!(regs::rax()), OperandSize::S32);
+                masm.asm.jmp_if(IntCmpKind::Ne, loop_label);
+                wasmtime_environ::error::Ok(())
+            })
+        })?;
+
+        Ok(())
+    }
+
     fn popcnt(&mut self, context: &mut CodeGenContext<Emission>, size: OperandSize) -> Result<()> {
         let src = context.pop_to_reg(self, None)?;
         if self.flags.has_popcnt() && self.flags.has_sse42() {
