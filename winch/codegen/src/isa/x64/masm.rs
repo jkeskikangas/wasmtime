@@ -7,13 +7,13 @@ use super::{
 };
 use crate::codegen::TailCallPlan;
 use crate::masm::{
-    DivKind, Extend, ExtendKind, ExtractLaneKind, FloatCmpKind, FloatScratch, Imm as I, IntCmpKind,
-    IntScratch, LaneSelector, LoadKind, MacroAssembler as Masm, MulWideKind, OperandSize, RegImm,
-    RemKind, ReplaceLaneKind, RmwOp, RoundingMode, Scratch, ScratchType, ShiftKind, SplatKind,
-    StoreKind, TRUSTED_FLAGS, TrapCode, TruncKind, UNTRUSTED_FLAGS, V128AbsKind, V128AddKind,
-    V128ConvertKind, V128ExtAddKind, V128ExtMulKind, V128ExtendKind, V128MaxKind, V128MinKind,
-    V128MulKind, V128NarrowKind, V128NegKind, V128SubKind, V128TruncKind, VectorCompareKind,
-    VectorEqualityKind, Zero,
+    DivKind, Extend, ExtendKind, ExtractLaneKind, FloatCmpKind, FloatScratch, Imm as I, IntBinOp,
+    IntCmpKind, IntScratch, LaneSelector, LoadKind, MacroAssembler as Masm, MulWideKind,
+    OperandSize, RegImm, RemKind, ReplaceLaneKind, RmwOp, RoundingMode, Scratch, ScratchType,
+    ShiftKind, SplatKind, StoreKind, TRUSTED_FLAGS, TrapCode, TruncKind, UNTRUSTED_FLAGS,
+    V128AbsKind, V128AddKind, V128ConvertKind, V128ExtAddKind, V128ExtMulKind, V128ExtendKind,
+    V128MaxKind, V128MinKind, V128MulKind, V128NarrowKind, V128NegKind, V128SubKind,
+    V128TruncKind, VectorCompareKind, VectorEqualityKind, Zero,
 };
 use crate::{
     Result,
@@ -1151,6 +1151,53 @@ impl Masm for MacroAssembler {
         } else {
             Ok(false)
         }
+    }
+
+    fn supports_mem_operands(&self) -> bool {
+        true
+    }
+
+    fn int_binop_mem(
+        &mut self,
+        op: IntBinOp,
+        dst: WritableReg,
+        src: Self::Address,
+        size: OperandSize,
+    ) -> Result<bool> {
+        match op {
+            IntBinOp::Add => self.asm.add_mr(&src, dst, size, TRUSTED_FLAGS),
+            IntBinOp::Sub => self.asm.sub_mr(&src, dst, size, TRUSTED_FLAGS),
+            IntBinOp::Mul => self.asm.mul_mr(&src, dst, size, TRUSTED_FLAGS),
+            IntBinOp::And => self.asm.and_mr(&src, dst, size, TRUSTED_FLAGS),
+            IntBinOp::Or => self.asm.or_mr(&src, dst, size, TRUSTED_FLAGS),
+            IntBinOp::Xor => self.asm.xor_mr(&src, dst, size, TRUSTED_FLAGS),
+        }
+        Ok(true)
+    }
+
+    fn cmp_mem_with_set(
+        &mut self,
+        dst: WritableReg,
+        rhs: Self::Address,
+        kind: IntCmpKind,
+        size: OperandSize,
+    ) -> Result<bool> {
+        self.asm.cmp_mr(dst.to_reg(), &rhs, size, TRUSTED_FLAGS);
+        self.asm.setcc(kind, dst);
+        Ok(true)
+    }
+
+    fn branch_mem(
+        &mut self,
+        kind: IntCmpKind,
+        lhs: Reg,
+        rhs: Self::Address,
+        taken: MachLabel,
+        size: OperandSize,
+    ) -> Result<bool> {
+        self.asm.cmp_mr(lhs, &rhs, size, TRUSTED_FLAGS);
+        self.asm.jmp_if(kind, taken);
+        Ok(true)
     }
 
     fn address_at_fp(&self, offset: i64) -> Result<Self::Address> {

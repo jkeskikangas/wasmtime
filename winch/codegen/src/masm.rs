@@ -262,6 +262,18 @@ impl Scratch {
     }
 }
 
+/// Integer binary ALU operation kinds that can fold a memory operand on ISAs
+/// supporting reg-mem ALU instructions (e.g. x86-64).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum IntBinOp {
+    Add,
+    Sub,
+    Mul,
+    And,
+    Or,
+    Xor,
+}
+
 /// Kinds of integer binary comparison in WebAssembly. The [`MacroAssembler`]
 /// implementation for each ISA is responsible for emitting the correct
 /// sequence of instructions when lowering to machine code.
@@ -1500,6 +1512,46 @@ pub(crate) trait MacroAssembler {
         &mut self,
         _src: RegImm,
         _dst: Self::Address,
+        _size: OperandSize,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Returns `true` if the target ISA supports folding memory operands into
+    /// integer ALU and comparison instructions.
+    fn supports_mem_operands(&self) -> bool {
+        false
+    }
+
+    /// Emit `dst = dst <op> *src` using a trusted memory operand, if supported.
+    fn int_binop_mem(
+        &mut self,
+        _op: IntBinOp,
+        _dst: WritableReg,
+        _src: Self::Address,
+        _size: OperandSize,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Emit `dst = (dst <kind> *rhs)` using a trusted memory operand, if supported.
+    fn cmp_mem_with_set(
+        &mut self,
+        _dst: WritableReg,
+        _rhs: Self::Address,
+        _kind: IntCmpKind,
+        _size: OperandSize,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Emit `if (lhs <kind> *rhs) goto taken` using a trusted memory operand, if supported.
+    fn branch_mem(
+        &mut self,
+        _kind: IntCmpKind,
+        _lhs: Reg,
+        _rhs: Self::Address,
+        _taken: MachLabel,
         _size: OperandSize,
     ) -> Result<bool> {
         Ok(false)

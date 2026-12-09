@@ -1256,6 +1256,131 @@ impl Assembler {
         self.emit(Inst::External { inst });
     }
 
+    /// Add memory operand to register.
+    pub fn add_mr(
+        &mut self,
+        src: &Address,
+        dst: WritableReg,
+        size: OperandSize,
+        flags: MemFlagsData,
+    ) {
+        let mem = Self::to_synthetic_amode(src, flags);
+        let dst = pair_gpr(dst);
+        let inst = match size {
+            OperandSize::S32 => asm::inst::addl_rm::new(dst, mem).into(),
+            OperandSize::S64 => asm::inst::addq_rm::new(dst, mem).into(),
+            _ => unimplemented!(),
+        };
+        self.emit(Inst::External { inst });
+    }
+
+    /// Subtract memory operand from register.
+    pub fn sub_mr(
+        &mut self,
+        src: &Address,
+        dst: WritableReg,
+        size: OperandSize,
+        flags: MemFlagsData,
+    ) {
+        let mem = Self::to_synthetic_amode(src, flags);
+        let dst = pair_gpr(dst);
+        let inst = match size {
+            OperandSize::S32 => asm::inst::subl_rm::new(dst, mem).into(),
+            OperandSize::S64 => asm::inst::subq_rm::new(dst, mem).into(),
+            _ => unimplemented!(),
+        };
+        self.emit(Inst::External { inst });
+    }
+
+    /// Bitwise AND memory operand with register.
+    pub fn and_mr(
+        &mut self,
+        src: &Address,
+        dst: WritableReg,
+        size: OperandSize,
+        flags: MemFlagsData,
+    ) {
+        let mem = Self::to_synthetic_amode(src, flags);
+        let dst = pair_gpr(dst);
+        let inst = match size {
+            OperandSize::S32 => asm::inst::andl_rm::new(dst, mem).into(),
+            OperandSize::S64 => asm::inst::andq_rm::new(dst, mem).into(),
+            _ => unimplemented!(),
+        };
+        self.emit(Inst::External { inst });
+    }
+
+    /// Bitwise OR memory operand with register.
+    pub fn or_mr(
+        &mut self,
+        src: &Address,
+        dst: WritableReg,
+        size: OperandSize,
+        flags: MemFlagsData,
+    ) {
+        let mem = Self::to_synthetic_amode(src, flags);
+        let dst = pair_gpr(dst);
+        let inst = match size {
+            OperandSize::S32 => asm::inst::orl_rm::new(dst, mem).into(),
+            OperandSize::S64 => asm::inst::orq_rm::new(dst, mem).into(),
+            _ => unimplemented!(),
+        };
+        self.emit(Inst::External { inst });
+    }
+
+    /// Bitwise XOR memory operand with register.
+    pub fn xor_mr(
+        &mut self,
+        src: &Address,
+        dst: WritableReg,
+        size: OperandSize,
+        flags: MemFlagsData,
+    ) {
+        let mem = Self::to_synthetic_amode(src, flags);
+        let dst = pair_gpr(dst);
+        let inst = match size {
+            OperandSize::S32 => asm::inst::xorl_rm::new(dst, mem).into(),
+            OperandSize::S64 => asm::inst::xorq_rm::new(dst, mem).into(),
+            _ => unimplemented!(),
+        };
+        self.emit(Inst::External { inst });
+    }
+
+    /// Multiply register by memory operand.
+    pub fn mul_mr(
+        &mut self,
+        src: &Address,
+        dst: WritableReg,
+        size: OperandSize,
+        flags: MemFlagsData,
+    ) {
+        let mem = Self::to_synthetic_amode(src, flags);
+        let dst = pair_gpr(dst);
+        let inst = match size {
+            OperandSize::S32 => asm::inst::imull_rm::new(dst, mem).into(),
+            OperandSize::S64 => asm::inst::imulq_rm::new(dst, mem).into(),
+            _ => unimplemented!(),
+        };
+        self.emit(Inst::External { inst });
+    }
+
+    /// Compare register with memory operand.
+    pub fn cmp_mr(
+        &mut self,
+        src1: Reg,
+        src2: &Address,
+        size: OperandSize,
+        flags: MemFlagsData,
+    ) {
+        let mem = Self::to_synthetic_amode(src2, flags);
+        let inst = match size {
+            OperandSize::S32 => asm::inst::cmpl_rm::new(src1, mem).into(),
+            OperandSize::S64 => asm::inst::cmpq_rm::new(src1, mem).into(),
+            _ => unimplemented!(),
+        };
+        self.emit(Inst::External { inst });
+    }
+
     /// Add register and register.
     pub fn add_rr(&mut self, src: Reg, dst: WritableReg, size: OperandSize) {
         let dst = pair_gpr(dst);

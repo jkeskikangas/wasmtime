@@ -7,7 +7,8 @@
 //! a [`crate::masm::MacroAssembler::cmp_with_set`] and instead emit
 //! a conditional jump inline when emitting the control flow instruction.
 use super::{
-    CodeGenContext, CodeGenError, Emission, OperandSize, Reg, TypedReg, exceptions::TryTableInfo,
+    CodeGenContext, CodeGenError, Emission, OperandSize, PendingCmpRhs, Reg, TypedReg,
+    exceptions::TryTableInfo,
 };
 use crate::{
     CallingConvention, Result,
@@ -499,9 +500,9 @@ impl ControlStackFrame {
                     let (kind, lhs, rhs) =
                         context.pop_pending_cmp_operands(masm, self.params::<M>()?.regs(), cmp)?;
                     self.init(masm, context)?;
-                    masm.branch(kind.invert(), lhs.reg, rhs, cont, cmp.size)?;
+                    context.emit_pending_branch(masm, kind.invert(), lhs.reg, rhs, cont, cmp.size)?;
                     context.free_reg(lhs);
-                    if let RegImm::Reg(r) = rhs {
+                    if let PendingCmpRhs::RegImm(RegImm::Reg(r)) = rhs {
                         context.free_reg(r);
                     }
                 } else {

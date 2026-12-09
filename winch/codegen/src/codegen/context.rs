@@ -10,7 +10,7 @@ use crate::{
     frame::Frame,
     isa::reg::RegClass,
     masm::{
-        ExtractLaneKind, Imm, IntCmpKind, IntScratch, MacroAssembler, MemMoveDirection,
+        ExtractLaneKind, Imm, IntBinOp, IntCmpKind, IntScratch, MacroAssembler, MemMoveDirection,
         OperandSize, RegImm, ReplaceLaneKind, SPOffset, ShiftKind, StackSlot,
     },
     reg::{Reg, WritableReg, writable},
@@ -20,6 +20,15 @@ use crate::{
 use smallvec::SmallVec;
 use wasmparser::{Ieee32, Ieee64};
 use wasmtime_environ::{VMOffsets, WasmHeapType, WasmValType};
+
+/// Right-hand operand for a deferred comparison (`PendingCmp`).
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum PendingCmpRhs {
+    RegImm(RegImm),
+    /// A Wasm local index whose frame slot will be folded directly as a memory
+    /// operand in `branch_mem` (computed after any intervening `spill()`).
+    Local(u32),
+}
 
 /// A deferred integer comparison that will be fused with an immediately
 /// following `if` or `br_if` instruction.
@@ -419,6 +428,169 @@ impl<'a> CodeGenContext<'a, Emission> {
         };
         self.stack.push(dst.into());
 
+        Ok(())
+    }
+
+    /// Prepares arguments for emitting an i32/i64 binary ALU operation, folding
+    /// immediate operands (on either side if `commutative`) and `Val::Local`
+    /// memory operands when supported by the target ISA.
+    pub fn int_binop_mem<F, M>(
+        &mut self,
+        masm: &mut M,
+        op: IntBinOp,
+        size: OperandSize,
+        commutative: bool,
+        mut emit: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&mut M, Reg, RegImm, OperandSize) -> Result<TypedReg>,
+        M: MacroAssembler,
+    {
+        let rhs_const = match size {
+            OperandSize::S32 => self.pop_i32_const().map(RegImm::i32),
+            OperandSize::S64 => self.pop_i64_const().map(RegImm::i64),
+            _ => unreachable!(),
+        };
+        if let Some(imm) = rhs_const {
+            let lhs = self.pop_to_reg(masm, None)?;
+            let dst = emit(masm, lhs.reg, imm, size)?;
+            self.stack.push(dst.into());
+            return Ok(());
+        }
+
+        if masm.supports_mem_operands() {
+            if let Some(Val::Local(local)) = self.stack.peek().copied() {
+                self.stack.pop();
+                let lhs = self.pop_to_reg(masm, None)?;
+                let slot = self.frame.get_wasm_local(local.index);
+                let addr = masm.local_address(slot)?;
+                if masm.int_binop_mem(op, writable!(lhs.reg), addr, size)? {
+                    self.stack.push(lhs.into());
+                    return Ok(());
+                }
+                // Fallback if ISA declined memory operand.
+                let rhs = self.reg_for_type(local.ty, masm)?;
+                masm.load(addr, writable!(rhs), size)?;
+                let dst = emit(masm, lhs.reg, rhs.into(), size)?;
+                self.free_reg(rhs);
+                self.stack.push(dst.into());
+                return Ok(());
+            }
+        }
+
+        let rhs = self.pop_to_reg(masm, None)?;
+        if commutative {
+            let lhs_const = match size {
+                OperandSize::S32 => self.pop_i32_const().map(RegImm::i32),
+                OperandSize::S64 => self.pop_i64_const().map(RegImm::i64),
+                _ => unreachable!(),
+            };
+            if let Some(imm) = lhs_const {
+                let dst = emit(masm, rhs.reg, imm, size)?;
+                self.stack.push(dst.into());
+                return Ok(());
+            }
+
+            if masm.supports_mem_operands() {
+                if let Some(Val::Local(local)) = self.stack.peek().copied() {
+                    self.stack.pop();
+                    let slot = self.frame.get_wasm_local(local.index);
+                    let addr = masm.local_address(slot)?;
+                    if masm.int_binop_mem(op, writable!(rhs.reg), addr, size)? {
+                        self.stack.push(rhs.into());
+                        return Ok(());
+                    }
+                    let lhs = self.reg_for_type(local.ty, masm)?;
+                    masm.load(addr, writable!(lhs), size)?;
+                    let dst = emit(masm, lhs, rhs.reg.into(), size)?;
+                    self.free_reg(rhs);
+                    self.stack.push(dst.into());
+                    return Ok(());
+                }
+            }
+        }
+
+        let lhs = self.pop_to_reg(masm, None)?;
+        let dst = emit(masm, lhs.reg, rhs.reg.into(), size)?;
+        self.free_reg(rhs);
+        self.stack.push(dst.into());
+        Ok(())
+    }
+
+    /// Prepares arguments for emitting an i32/i64 comparison with `setcc`,
+    /// folding immediate operands (on either side) and `Val::Local` memory
+    /// operands when supported by the target ISA.
+    pub fn int_cmp_mem<M: MacroAssembler>(
+        &mut self,
+        masm: &mut M,
+        kind: IntCmpKind,
+        size: OperandSize,
+    ) -> Result<()> {
+        let rhs_const = match size {
+            OperandSize::S32 => self.pop_i32_const().map(RegImm::i32),
+            OperandSize::S64 => self.pop_i64_const().map(RegImm::i64),
+            _ => unreachable!(),
+        };
+        if let Some(imm) = rhs_const {
+            let lhs = self.pop_to_reg(masm, None)?;
+            masm.cmp_with_set(writable!(lhs.reg), imm, kind, size)?;
+            self.stack.push(TypedReg::i32(lhs.reg).into());
+            return Ok(());
+        }
+
+        if masm.supports_mem_operands() {
+            if let Some(Val::Local(local)) = self.stack.peek().copied() {
+                self.stack.pop();
+                let lhs = self.pop_to_reg(masm, None)?;
+                let slot = self.frame.get_wasm_local(local.index);
+                let addr = masm.local_address(slot)?;
+                if masm.cmp_mem_with_set(writable!(lhs.reg), addr, kind, size)? {
+                    self.stack.push(TypedReg::i32(lhs.reg).into());
+                    return Ok(());
+                }
+                let rhs = self.reg_for_type(local.ty, masm)?;
+                masm.load(addr, writable!(rhs), size)?;
+                masm.cmp_with_set(writable!(lhs.reg), rhs.into(), kind, size)?;
+                self.free_reg(rhs);
+                self.stack.push(TypedReg::i32(lhs.reg).into());
+                return Ok(());
+            }
+        }
+
+        let rhs = self.pop_to_reg(masm, None)?;
+        let lhs_const = match size {
+            OperandSize::S32 => self.pop_i32_const().map(RegImm::i32),
+            OperandSize::S64 => self.pop_i64_const().map(RegImm::i64),
+            _ => unreachable!(),
+        };
+        if let Some(imm) = lhs_const {
+            masm.cmp_with_set(writable!(rhs.reg), imm, kind.swap_operands(), size)?;
+            self.stack.push(TypedReg::i32(rhs.reg).into());
+            return Ok(());
+        }
+
+        if masm.supports_mem_operands() {
+            if let Some(Val::Local(local)) = self.stack.peek().copied() {
+                self.stack.pop();
+                let slot = self.frame.get_wasm_local(local.index);
+                let addr = masm.local_address(slot)?;
+                if masm.cmp_mem_with_set(writable!(rhs.reg), addr, kind.swap_operands(), size)? {
+                    self.stack.push(TypedReg::i32(rhs.reg).into());
+                    return Ok(());
+                }
+                let lhs = self.reg_for_type(local.ty, masm)?;
+                masm.load(addr, writable!(lhs), size)?;
+                masm.cmp_with_set(writable!(lhs), rhs.reg.into(), kind, size)?;
+                self.free_reg(rhs);
+                self.stack.push(TypedReg::i32(lhs).into());
+                return Ok(());
+            }
+        }
+
+        let lhs = self.pop_to_reg(masm, None)?;
+        masm.cmp_with_set(writable!(lhs.reg), rhs.reg.into(), kind, size)?;
+        self.free_reg(rhs);
+        self.stack.push(TypedReg::i32(lhs.reg).into());
         Ok(())
     }
 
@@ -993,7 +1165,7 @@ impl<'a> CodeGenContext<'a, Emission> {
         masm: &mut M,
         excluded_regs: impl IntoIterator<Item = &'r Reg> + Copy,
         cmp: PendingCmp,
-    ) -> Result<(IntCmpKind, TypedReg, RegImm)> {
+    ) -> Result<(IntCmpKind, TypedReg, PendingCmpRhs)> {
         self.without(excluded_regs, masm, |cx, masm| {
             if cmp.is_eqz {
                 let lhs = cx.pop_to_reg(masm, None)?;
@@ -1002,7 +1174,7 @@ impl<'a> CodeGenContext<'a, Emission> {
                     OperandSize::S64 => RegImm::i64(0),
                     _ => unreachable!(),
                 };
-                return Ok((cmp.kind, lhs, rhs));
+                return Ok((cmp.kind, lhs, PendingCmpRhs::RegImm(rhs)));
             }
 
             let rhs_imm = match cmp.size {
@@ -1012,7 +1184,15 @@ impl<'a> CodeGenContext<'a, Emission> {
             };
             if let Some(imm) = rhs_imm {
                 let lhs = cx.pop_to_reg(masm, None)?;
-                return Ok((cmp.kind, lhs, imm));
+                return Ok((cmp.kind, lhs, PendingCmpRhs::RegImm(imm)));
+            }
+
+            if masm.supports_mem_operands() {
+                if let Some(Val::Local(local)) = cx.stack.peek().copied() {
+                    cx.stack.pop();
+                    let lhs = cx.pop_to_reg(masm, None)?;
+                    return Ok((cmp.kind, lhs, PendingCmpRhs::Local(local.index)));
+                }
             }
 
             let rhs = cx.pop_to_reg(masm, None)?;
@@ -1022,11 +1202,49 @@ impl<'a> CodeGenContext<'a, Emission> {
                 _ => unreachable!(),
             };
             if let Some(imm) = lhs_imm {
-                return Ok((cmp.kind.swap_operands(), rhs, imm));
+                return Ok((cmp.kind.swap_operands(), rhs, PendingCmpRhs::RegImm(imm)));
+            }
+
+            if masm.supports_mem_operands() {
+                if let Some(Val::Local(local)) = cx.stack.peek().copied() {
+                    cx.stack.pop();
+                    return Ok((
+                        cmp.kind.swap_operands(),
+                        rhs,
+                        PendingCmpRhs::Local(local.index),
+                    ));
+                }
             }
 
             let lhs = cx.pop_to_reg(masm, None)?;
-            Ok((cmp.kind, lhs, RegImm::reg(rhs.reg)))
+            Ok((cmp.kind, lhs, PendingCmpRhs::RegImm(RegImm::reg(rhs.reg))))
         })?
+    }
+
+    /// Emit a branch for a deferred comparison whose RHS may be a `RegImm` or
+    /// a `Val::Local` slot (computed at the current SP after any spills).
+    pub fn emit_pending_branch<M: MacroAssembler>(
+        &mut self,
+        masm: &mut M,
+        kind: IntCmpKind,
+        lhs: Reg,
+        rhs: PendingCmpRhs,
+        taken: cranelift_codegen::MachLabel,
+        size: OperandSize,
+    ) -> Result<()> {
+        match rhs {
+            PendingCmpRhs::RegImm(ri) => masm.branch(kind, lhs, ri, taken, size),
+            PendingCmpRhs::Local(index) => {
+                let slot = self.frame.get_wasm_local(index);
+                let addr = masm.local_address(slot)?;
+                if !masm.branch_mem(kind, lhs, addr, taken, size)? {
+                    let tmp = self.any_gpr(masm)?;
+                    masm.load(addr, writable!(tmp), size)?;
+                    masm.branch(kind, lhs, tmp.into(), taken, size)?;
+                    self.free_reg(tmp);
+                }
+                Ok(())
+            }
+        }
     }
 }
