@@ -1427,9 +1427,33 @@ impl<'a> CodeGenContext<'a, Emission> {
         Self::spill_impl(&mut self.stack, &mut self.regalloc, &self.frame, masm)
     }
 
+    /// Spill only live registers and GC references in `stack[..len - keep_top]`,
+    /// leaving non-GC `Val::Local` and scalar constants unspilled.
+    pub fn spill_regs_and_gc_refs<M: MacroAssembler>(
+        &mut self,
+        masm: &mut M,
+        keep_top: usize,
+    ) -> Result<()> {
+        let spill_end = self.stack.len().saturating_sub(keep_top);
+        for v in &mut self.stack.inner_mut()[..spill_end] {
+            let keep = match *v {
+                Val::Local(_) | Val::I32(_) | Val::I64(_) | Val::F32(_) | Val::F64(_)
+                    if !v.needs_stack_map() =>
+                {
+                    true
+                }
+                _ => false,
+            };
+            if !keep {
+                Self::spill_val(v, &mut self.regalloc, &self.frame, masm)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Spill the value stack before a call, avoiding unnecessary spills of
-    /// non-GC-ref call arguments (`Val::Local` and non-clobbered `Val::Reg`)
-    /// that `FnCall::assign` can load directly into ABI argument locations.
+    /// non-GC-ref `Val::Local`, scalar constants, and non-clobbered `Val::Reg`
+    /// arguments that `FnCall::assign` can load directly into ABI locations.
     pub fn spill_for_call<M: MacroAssembler>(
         &mut self,
         masm: &mut M,
@@ -1440,9 +1464,21 @@ impl<'a> CodeGenContext<'a, Emission> {
         let len = self.stack.len();
         let arg_start = len.saturating_sub(arg_count);
 
-        // Spill everything below the call arguments unconditionally.
+        // Below the call arguments, only live registers and GC references need
+        // spilling; non-GC locals (pinned locals are saved/reloaded around the
+        // call in `FnCall::emit`) and scalar constants are preserved across calls.
         for v in &mut self.stack.inner_mut()[..arg_start] {
-            Self::spill_val(v, &mut self.regalloc, &self.frame, masm)?;
+            let keep = match *v {
+                Val::Local(_) | Val::I32(_) | Val::I64(_) | Val::F32(_) | Val::F64(_)
+                    if !v.needs_stack_map() =>
+                {
+                    true
+                }
+                _ => false,
+            };
+            if !keep {
+                Self::spill_val(v, &mut self.regalloc, &self.frame, masm)?;
+            }
         }
 
         // Track ABI registers already written by earlier arguments (starting
@@ -1454,14 +1490,19 @@ impl<'a> CodeGenContext<'a, Emission> {
             }
         }
 
-        // For the call arguments themselves, keep non-GC-ref `Val::Local` and
-        // non-clobbered `Val::Reg` in place so `FnCall::assign` loads them
-        // directly without pushing to and popping from the machine stack.
+        // For the call arguments themselves, keep non-GC-ref `Val::Local`,
+        // scalar constants, and non-clobbered `Val::Reg` in place so
+        // `FnCall::assign` loads them directly without pushing to and popping
+        // from the machine stack.
         let arg_operands = &sig.params_without_retptr()[context_arg_count..];
         let stack_slice = &mut self.stack.inner_mut()[arg_start..];
         for (op, v) in arg_operands.iter().zip(stack_slice.iter_mut()) {
             let keep = match *v {
-                Val::Local(_) if !v.needs_stack_map() => true,
+                Val::Local(_) | Val::I32(_) | Val::I64(_) | Val::F32(_) | Val::F64(_)
+                    if !v.needs_stack_map() =>
+                {
+                    true
+                }
                 Val::Reg(tr) if !v.needs_stack_map() && !written_regs.contains(&tr.reg) => true,
                 _ => false,
             };

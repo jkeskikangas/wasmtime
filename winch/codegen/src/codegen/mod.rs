@@ -941,16 +941,31 @@ where
         let builtin = self.env.builtins.table_get_lazy_init_func_ref::<M::ABI>()?;
 
         // Request the builtin's result register and use it to hold the table
-        // element value. We preemptively spill and request this register to
-        // avoid conflict at the control flow merge below. Requesting the result
-        // register is safe since we know ahead-of-time the builtin's signature.
-        self.context.spill(self.masm)?;
-        let elem_value: Reg = self.context.reg(
-            builtin.sig().results.unwrap_singleton().unwrap_reg(),
-            self.masm,
-        )?;
-
-        let index = self.context.pop_to_reg(self.masm, None)?;
+        // element value. Spill only live registers and GC refs below the table
+        // index so `Val::Local`/constant call arguments stay unspilled and the
+        // index itself is never pushed to and immediately popped from the stack.
+        // `FnCall::emit` on the lazy-init slow path will therefore emit zero
+        // spills below its builtin arguments, keeping the stack balanced.
+        self.context.spill_regs_and_gc_refs(self.masm, 1)?;
+        let elem_value_reg = builtin.sig().results.unwrap_singleton().unwrap_reg();
+        let (index, elem_value) = if self.context.stack.peek().is_some_and(|v| v.is_reg()) {
+            let reg = self.context.pop_to_reg(self.masm, None)?;
+            let index = if reg.reg == elem_value_reg {
+                let tmp = self.context.any_gpr(self.masm)?;
+                self.masm
+                    .mov(writable!(tmp), reg.reg.into(), reg.ty.try_into()?)?;
+                self.context.free_reg(reg.reg);
+                TypedReg::new(reg.ty, tmp)
+            } else {
+                reg
+            };
+            let elem_value = self.context.reg(elem_value_reg, self.masm)?;
+            (index, elem_value)
+        } else {
+            let elem_value = self.context.reg(elem_value_reg, self.masm)?;
+            let index = self.context.pop_to_reg(self.masm, None)?;
+            (index, elem_value)
+        };
         let base = self.context.any_gpr(self.masm)?;
 
         let elem_addr = self.emit_compute_table_elem_addr(index.into(), base, &table_data)?;
