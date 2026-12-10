@@ -1731,6 +1731,9 @@ where
     }
 
     fn visit_local_get(&mut self, index: u32) -> Self::Output {
+        if self.context.skip_next_local_get.take() == Some(index) {
+            return Ok(());
+        }
         use WasmValType::*;
         let context = &mut self.context;
         let slot = context.frame.get_wasm_local(index);
@@ -1750,6 +1753,13 @@ where
     }
 
     fn visit_local_set(&mut self, index: u32) -> Self::Output {
+        if self.context.elide_local_set_get == Some(index) {
+            self.context.skip_next_local_get = Some(index);
+            return Ok(());
+        }
+        if self.context.frame.is_zero_get_scalar(index) {
+            return self.visit_drop();
+        }
         // Materialize any references to the same local index that are in the
         // value stack before overwriting the local slot.
         if self.context.stack.contains_latent_local(index) {
@@ -2356,6 +2366,9 @@ where
     }
 
     fn visit_local_tee(&mut self, index: u32) -> Self::Output {
+        if self.context.frame.is_zero_get_scalar(index) {
+            return Ok(());
+        }
         if self.context.frame.pinned_reg(index).is_some() {
             let ty = self.context.frame.get_wasm_local(index).ty;
             self.visit_local_set(index)?;

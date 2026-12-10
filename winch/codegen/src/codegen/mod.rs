@@ -465,13 +465,51 @@ where
             let offset = ops.original_position();
             // All i32/i64 comparison operators (0x45..=0x5a) and ordered
             // f32/f64 comparisons (0x5d..=0x60, 0x63..=0x66) are single-byte
-            // opcodes with no immediates. Peek the following opcode byte to
-            // fuse with `if` (0x04) or `br_if` (0x0d).
+            // opcodes with no immediates. Peek ahead to fuse with `if` (0x04)
+            // or `br_if` (0x0d) (even across an elided single-use scalar
+            // `local.set $t; local.get $t` or zero-get `local.tee $t`), and
+            // detect elidable `local.set $t; local.get $t` pairs.
             let mut peek = ops.get_binary_reader();
-            self.context.next_op_is_branch = self.context.reachable
-                && peek.bytes_remaining() >= 2
-                && matches!(peek.read_u8(), Ok(0x45..=0x5a | 0x5d..=0x60 | 0x63..=0x66))
-                && matches!(peek.read_u8(), Ok(0x04 | 0x0d));
+            self.context.next_op_is_branch = false;
+            self.context.elide_local_set_get = None;
+            if self.context.reachable {
+                if let Ok(op0) = peek.read_u8() {
+                    if matches!(op0, 0x45..=0x5a | 0x5d..=0x60 | 0x63..=0x66) {
+                        if let Ok(op1) = peek.read_u8() {
+                            if matches!(op1, 0x04 | 0x0d) {
+                                self.context.next_op_is_branch = true;
+                            } else if op1 == 0x21 {
+                                if let Ok(idx) = peek.read_var_u32() {
+                                    if self.context.frame.is_single_get_scalar(idx)
+                                        && peek.read_u8().ok() == Some(0x20)
+                                        && peek.read_var_u32().ok() == Some(idx)
+                                        && matches!(peek.read_u8(), Ok(0x04 | 0x0d))
+                                    {
+                                        self.context.next_op_is_branch = true;
+                                    }
+                                }
+                            } else if op1 == 0x22 {
+                                if let Ok(idx) = peek.read_var_u32() {
+                                    if self.context.frame.is_zero_get_scalar(idx)
+                                        && matches!(peek.read_u8(), Ok(0x04 | 0x0d))
+                                    {
+                                        self.context.next_op_is_branch = true;
+                                    }
+                                }
+                            }
+                        }
+                    } else if op0 == 0x21 {
+                        if let Ok(idx) = peek.read_var_u32() {
+                            if self.context.frame.is_single_get_scalar(idx)
+                                && peek.read_u8().ok() == Some(0x20)
+                                && peek.read_var_u32().ok() == Some(idx)
+                            {
+                                self.context.elide_local_set_get = Some(idx);
+                            }
+                        }
+                    }
+                }
+            }
             ops.visit_operator(&mut ValidateThenVisit(
                 validator.simd_visitor(offset),
                 self,

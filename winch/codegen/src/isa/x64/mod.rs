@@ -137,7 +137,7 @@ impl TargetIsa for X64 {
         } else {
             (false, false)
         };
-        let (mem0_base_reg, pinned) = select_pinned_regs(
+        let (mem0_base_reg, pinned, local_get_counts) = select_pinned_regs(
             &frame,
             body.clone(),
             &[regs::rbx(), regs::r12(), regs::r13(), regs::r15()],
@@ -157,6 +157,7 @@ impl TargetIsa for X64 {
         }
         frame.set_mem0_base_reg(mem0_base_reg);
         frame.set_pinned_locals(pinned);
+        frame.set_local_get_counts(local_get_counts);
         let regalloc = RegAlloc::from(gpr, fpr);
         let codegen_context = CodeGenContext::new(regalloc, stack, frame, &vmoffsets);
         let codegen = CodeGen::new(
@@ -217,15 +218,20 @@ fn select_pinned_regs(
     candidate_fprs: &[Reg],
     can_cache_mem0: bool,
     mem0_imported: bool,
-) -> (Option<Reg>, SmallVec<[(u32, Reg, WasmValType); 8]>) {
+) -> (
+    Option<Reg>,
+    SmallVec<[(u32, Reg, WasmValType); 8]>,
+    SmallVec<[u8; 64]>,
+) {
     let num_locals = frame.wasm_locals_len();
     if (candidate_gprs.is_empty() && candidate_fprs.is_empty())
         || (num_locals == 0 && !can_cache_mem0)
     {
-        return (None, SmallVec::new());
+        return (None, SmallVec::new(), SmallVec::new());
     }
 
     let mut scores: SmallVec<[u32; 32]> = smallvec![0u32; num_locals];
+    let mut get_counts: SmallVec<[u8; 64]> = smallvec![0u8; num_locals];
     let mut loop_stack: SmallVec<[bool; 32]> = SmallVec::new();
     let mut loop_depth: u32 = 0;
     let mut call_weight: u32 = 0;
@@ -236,11 +242,11 @@ fn select_pinned_regs(
     let mut ops = OperatorsReader::new(body);
     while !ops.eof() {
         let Ok(op) = ops.read() else {
-            return (None, SmallVec::new());
+            return (None, SmallVec::new(), SmallVec::new());
         };
         let w = 1u32 << loop_depth.min(4);
         match op {
-            Operator::TryTable { .. } => return (None, SmallVec::new()),
+            Operator::TryTable { .. } => return (None, SmallVec::new(), SmallVec::new()),
             Operator::Loop { .. } => {
                 loop_stack.push(true);
                 loop_depth += 1;
@@ -253,9 +259,15 @@ fn select_pinned_regs(
                     loop_depth = loop_depth.saturating_sub(1);
                 }
             }
-            Operator::LocalGet { local_index }
-            | Operator::LocalSet { local_index }
-            | Operator::LocalTee { local_index } => {
+            Operator::LocalGet { local_index } => {
+                if let Some(c) = get_counts.get_mut(local_index as usize) {
+                    *c = c.saturating_add(1).min(2);
+                }
+                if let Some(s) = scores.get_mut(local_index as usize) {
+                    *s = s.saturating_add(w);
+                }
+            }
+            Operator::LocalSet { local_index } | Operator::LocalTee { local_index } => {
                 if let Some(s) = scores.get_mut(local_index as usize) {
                     *s = s.saturating_add(w);
                 }
@@ -385,5 +397,5 @@ fn select_pinned_regs(
     for ((_, idx, ty), &reg) in top_fpr.into_iter().zip(candidate_fprs.iter()) {
         result.push((idx, reg, ty));
     }
-    (mem0_base_reg, result)
+    (mem0_base_reg, result, get_counts)
 }

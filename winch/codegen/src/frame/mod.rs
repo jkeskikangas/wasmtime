@@ -111,6 +111,10 @@ pub(crate) struct Frame<P: CodeGenPhase> {
     /// Optional dedicated GPR caching linear memory 0's base pointer
     /// (loaded in prologue and reloaded after calls).
     mem0_base_reg: Option<Reg>,
+
+    /// Per-local saturated `local.get` counts (0, 1, or 2+) from the pre-scan.
+    /// Empty if the pre-scan was skipped.
+    local_get_counts: SmallVec<[u8; 64]>,
 }
 
 impl Frame<Prologue> {
@@ -180,6 +184,7 @@ impl Frame<Prologue> {
             num_wasm_params,
             pinned_locals: SmallVec::new(),
             mem0_base_reg: None,
+            local_get_counts: SmallVec::new(),
         })
     }
 
@@ -219,6 +224,11 @@ impl Frame<Prologue> {
         self.mem0_base_reg
     }
 
+    /// Record per-local saturated `local.get` counts from the pre-scan.
+    pub fn set_local_get_counts(&mut self, counts: SmallVec<[u8; 64]>) {
+        self.local_get_counts = counts;
+    }
+
     /// Returns an iterator over all the [`LocalSlot`]s in the frame, including
     /// the [`SpecialLocals`].
     pub fn locals(&self) -> impl Iterator<Item = &LocalSlot> {
@@ -238,6 +248,7 @@ impl Frame<Prologue> {
             num_wasm_params: self.num_wasm_params,
             pinned_locals: self.pinned_locals,
             mem0_base_reg: self.mem0_base_reg,
+            local_get_counts: self.local_get_counts,
         }
     }
 
@@ -369,6 +380,40 @@ impl Frame<Emission> {
     #[inline]
     pub fn mem0_base_reg(&self) -> Option<Reg> {
         self.mem0_base_reg
+    }
+
+    /// Returns `true` if `index` is a non-GC scalar local with exactly one
+    /// `local.get` in the entire function body.
+    #[inline]
+    pub fn is_single_get_scalar(&self, index: u32) -> bool {
+        self.local_get_counts.get(index as usize).copied() == Some(1)
+            && matches!(
+                self.wasm_locals.get(index as usize).map(|s| s.ty),
+                Some(
+                    WasmValType::I32
+                        | WasmValType::I64
+                        | WasmValType::F32
+                        | WasmValType::F64
+                        | WasmValType::V128
+                )
+            )
+    }
+
+    /// Returns `true` if `index` is a non-GC scalar local with zero
+    /// `local.get` uses in the entire function body.
+    #[inline]
+    pub fn is_zero_get_scalar(&self, index: u32) -> bool {
+        self.local_get_counts.get(index as usize).copied() == Some(0)
+            && matches!(
+                self.wasm_locals.get(index as usize).map(|s| s.ty),
+                Some(
+                    WasmValType::I32
+                        | WasmValType::I64
+                        | WasmValType::F32
+                        | WasmValType::F64
+                        | WasmValType::V128
+                )
+            )
     }
 
     /// Get the [`LocalSlot`] for a special local.

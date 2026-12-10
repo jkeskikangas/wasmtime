@@ -184,6 +184,12 @@ pub(crate) struct CodeGenContext<'a, P: CodeGenPhase> {
     pub pending_cmp: Option<PendingCmp>,
     /// Intra-basic-block write-through cache mapping free registers to Wasm locals.
     pub local_cache: LocalRegCache,
+    /// When the current `local.set $idx` is immediately followed by `local.get $idx`
+    /// and `$idx` is a single-get scalar local, elide both operations.
+    pub elide_local_set_get: Option<u32>,
+    /// Set by an elided `local.set $idx` so the immediately following `local.get $idx`
+    /// is skipped as a no-op.
+    pub skip_next_local_get: Option<u32>,
 }
 
 impl<'a> CodeGenContext<'a, Emission> {
@@ -266,6 +272,8 @@ impl<'a> CodeGenContext<'a, Prologue> {
             next_op_is_branch: false,
             pending_cmp: None,
             local_cache: LocalRegCache::default(),
+            elide_local_set_get: None,
+            skip_next_local_get: None,
         }
     }
 
@@ -281,6 +289,8 @@ impl<'a> CodeGenContext<'a, Prologue> {
             next_op_is_branch: false,
             pending_cmp: None,
             local_cache: LocalRegCache::default(),
+            elide_local_set_get: None,
+            skip_next_local_get: None,
         }
     }
 }
