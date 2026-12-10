@@ -1795,6 +1795,12 @@ where
             self.masm.store(imm, addr, ty.try_into()?)?;
             return Ok(());
         }
+        let const_src = match self.context.stack.peek() {
+            Some(Val::F64(v)) => Some((v.bits(), WasmValType::F64)),
+            Some(Val::F32(v)) => Some((v.bits() as u64, WasmValType::F32)),
+            Some(Val::I64(v)) if i32::try_from(*v).is_err() => Some((*v as u64, WasmValType::I64)),
+            _ => None,
+        };
         let src = self.emit_set_local(index)?;
         self.context.free_reg(src);
         if self.context.frame.pinned_reg(index).is_none()
@@ -1804,6 +1810,9 @@ where
             )
         {
             self.context.local_cache.set(src.reg, index, src.ty);
+        }
+        if let Some((bits, ty)) = const_src {
+            self.context.local_cache.set_const(src.reg, bits, ty);
         }
         Ok(())
     }

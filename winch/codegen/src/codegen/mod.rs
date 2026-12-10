@@ -1959,6 +1959,14 @@ where
                                     .address_at_reg_indexed(vmctx!(M), vmctx!(M), 0)
                                     .is_some()
                             {
+                                let const_src = match self.context.stack.peek() {
+                                    Some(Val::F64(v)) => Some((v.bits(), WasmValType::F64)),
+                                    Some(Val::F32(v)) => Some((v.bits() as u64, WasmValType::F32)),
+                                    Some(Val::I64(v)) if i32::try_from(*v).is_err() => {
+                                        Some((*v as u64, WasmValType::I64))
+                                    }
+                                    _ => None,
+                                };
                                 let reg_src = if imm_src.is_some() {
                                     self.context.stack.pop();
                                     None
@@ -2034,6 +2042,9 @@ where
                                         )?;
                                     }
                                     self.context.free_reg(src_reg);
+                                    if let Some((bits, ty)) = const_src {
+                                        self.context.local_cache.set_const(src_reg.reg, bits, ty);
+                                    }
                                 }
                                 self.context.free_reg(index);
                                 return Ok(());
@@ -2077,24 +2088,17 @@ where
         let bound = self.context.any_gpr(self.masm)?;
         let tmp = self.context.any_gpr(self.masm)?;
         let ptr_size: OperandSize = self.env.ptr_type().try_into()?;
+        let bound_size = table_data.current_elements_size;
 
-        if let Some(offset) = table_data.import_from {
-            // If the table data declares a particular offset base,
-            // load the address into a register to further use it as
-            // the table address.
+        let bound_addr = if let Some(offset) = table_data.import_from {
             self.masm
                 .load_ptr(self.masm.address_at_vmctx(offset)?, writable!(base))?;
+            self.masm
+                .address_at_reg(base, table_data.current_elems_offset)?
         } else {
-            // Else, simply move the vmctx register into the addr register as
-            // the base to calculate the table address.
-            self.masm.mov(writable!(base), vmctx!(M).into(), ptr_size)?;
+            self.masm
+                .address_at_vmctx(table_data.current_elems_offset)?
         };
-
-        // OOB check.
-        let bound_addr = self
-            .masm
-            .address_at_reg(base, table_data.current_elems_offset)?;
-        let bound_size = table_data.current_elements_size;
         self.masm.load(bound_addr, writable!(bound), bound_size)?;
         self.masm.cmp(index, bound.into(), bound_size)?;
         self.masm
@@ -2104,6 +2108,12 @@ where
         // element address.
         // Moving the value of the index register to the scratch register
         // also avoids overwriting the context of the index register.
+        let base_ptr_addr = if table_data.import_from.is_some() {
+            self.masm.address_at_reg(base, table_data.offset)?
+        } else {
+            self.masm.address_at_vmctx(table_data.offset)?
+        };
+        let spectre = self.env.table_access_spectre_mitigation();
         self.masm.with_scratch::<IntScratch, _>(|masm, scratch| {
             masm.mov(scratch.writable(), index.into(), bound_size)?;
             masm.mul(
@@ -2112,17 +2122,16 @@ where
                 RegImm::i32(table_data.element_size.bytes() as i32),
                 table_data.element_size,
             )?;
-            masm.load_ptr(
-                masm.address_at_reg(base, table_data.offset)?,
-                writable!(base),
-            )?;
+            masm.load_ptr(base_ptr_addr, writable!(base))?;
             // Copy the value of the table base into a temporary register
             // so that we can use it later in case of a misspeculation.
-            masm.mov(writable!(tmp), base.into(), ptr_size)?;
+            if spectre {
+                masm.mov(writable!(tmp), base.into(), ptr_size)?;
+            }
             // Calculate the address of the table element.
             masm.add(writable!(base), base, scratch.inner().into(), ptr_size)
         })?;
-        if self.env.table_access_spectre_mitigation() {
+        if spectre {
             // Perform a bounds check and override the value of the
             // table element address in case the index is out of bounds.
             self.masm.cmp(index, bound.into(), bound_size)?;

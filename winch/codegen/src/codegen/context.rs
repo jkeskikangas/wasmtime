@@ -21,24 +21,32 @@ use smallvec::SmallVec;
 use wasmparser::{Ieee32, Ieee64};
 use wasmtime_environ::{VMOffsets, WasmHeapType, WasmValType};
 
+#[derive(Copy, Clone, Debug, Default)]
+struct RegCacheSlot {
+    local: Option<(u32, WasmValType)>,
+    konst: Option<(u64, WasmValType)>,
+}
+
 /// Lightweight, write-through intra-basic-block cache tracking which *free*
-/// physical registers still hold an exact copy of a non-pinned Wasm local.
+/// physical registers still hold an exact copy of a non-pinned Wasm local
+/// and/or a recently materialized constant.
 ///
 /// Invariant: every cached register is currently FREE in `RegAlloc` and its
-/// value equals the local's home stack slot. Any allocation from `RegAlloc`,
-/// write to that local, call, or control-flow merge invalidates the entry.
+/// value equals the cached local's home stack slot and/or constant bit pattern.
+/// Any allocation from `RegAlloc`, call, or control-flow merge invalidates it;
+/// a write to a local invalidates only matching `local` entries.
 #[derive(Clone, Debug)]
 pub(crate) struct LocalRegCache {
-    gpr: [Option<(u32, WasmValType)>; 16],
-    fpr: [Option<(u32, WasmValType)>; 16],
+    gpr: [RegCacheSlot; 16],
+    fpr: [RegCacheSlot; 16],
     has_any: bool,
 }
 
 impl Default for LocalRegCache {
     fn default() -> Self {
         Self {
-            gpr: [None; 16],
-            fpr: [None; 16],
+            gpr: [RegCacheSlot::default(); 16],
+            fpr: [RegCacheSlot::default(); 16],
             has_any: false,
         }
     }
@@ -48,8 +56,8 @@ impl LocalRegCache {
     #[inline]
     pub fn clear(&mut self) {
         if self.has_any {
-            self.gpr = [None; 16];
-            self.fpr = [None; 16];
+            self.gpr = [RegCacheSlot::default(); 16];
+            self.fpr = [RegCacheSlot::default(); 16];
             self.has_any = false;
         }
     }
@@ -61,8 +69,22 @@ impl LocalRegCache {
             return;
         }
         match reg.class() {
-            RegClass::Int => self.gpr[enc] = Some((local_index, ty)),
-            RegClass::Float => self.fpr[enc] = Some((local_index, ty)),
+            RegClass::Int => self.gpr[enc].local = Some((local_index, ty)),
+            RegClass::Float => self.fpr[enc].local = Some((local_index, ty)),
+            _ => return,
+        }
+        self.has_any = true;
+    }
+
+    #[inline]
+    pub fn set_const(&mut self, reg: Reg, bits: u64, ty: WasmValType) {
+        let enc = reg.hw_enc();
+        if enc >= 16 {
+            return;
+        }
+        match reg.class() {
+            RegClass::Int => self.gpr[enc].konst = Some((bits, ty)),
+            RegClass::Float => self.fpr[enc].konst = Some((bits, ty)),
             _ => return,
         }
         self.has_any = true;
@@ -78,8 +100,8 @@ impl LocalRegCache {
             return;
         }
         match reg.class() {
-            RegClass::Int => self.gpr[enc] = None,
-            RegClass::Float => self.fpr[enc] = None,
+            RegClass::Int => self.gpr[enc] = RegCacheSlot::default(),
+            RegClass::Float => self.fpr[enc] = RegCacheSlot::default(),
             _ => {}
         }
     }
@@ -90,13 +112,13 @@ impl LocalRegCache {
             return;
         }
         for slot in &mut self.gpr {
-            if matches!(*slot, Some((idx, _)) if idx == local_index) {
-                *slot = None;
+            if matches!(slot.local, Some((idx, _)) if idx == local_index) {
+                slot.local = None;
             }
         }
         for slot in &mut self.fpr {
-            if matches!(*slot, Some((idx, _)) if idx == local_index) {
-                *slot = None;
+            if matches!(slot.local, Some((idx, _)) if idx == local_index) {
+                slot.local = None;
             }
         }
     }
@@ -112,7 +134,28 @@ impl LocalRegCache {
             _ => return None,
         };
         for (enc, slot) in slots.iter().enumerate() {
-            if matches!(*slot, Some((idx, slot_ty)) if idx == local_index && slot_ty == ty) {
+            if matches!(slot.local, Some((idx, slot_ty)) if idx == local_index && slot_ty == ty) {
+                let reg = Reg::from(class, enc);
+                if regalloc.reg_available(reg) {
+                    return Some(reg);
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn find_const(&self, bits: u64, ty: WasmValType, regalloc: &RegAlloc) -> Option<Reg> {
+        if !self.has_any {
+            return None;
+        }
+        let (class, slots) = match ty {
+            WasmValType::I64 => (RegClass::Int, &self.gpr),
+            WasmValType::F32 | WasmValType::F64 => (RegClass::Float, &self.fpr),
+            _ => return None,
+        };
+        for (enc, slot) in slots.iter().enumerate() {
+            if matches!(slot.konst, Some((b, slot_ty)) if b == bits && slot_ty == ty) {
                 let reg = Reg::from(class, enc);
                 if regalloc.reg_available(reg) {
                     return Some(reg);
@@ -410,9 +453,9 @@ impl<'a> CodeGenContext<'a, Emission> {
         }
 
         let val = self.stack.pop().expect("a value at stack top");
-        // Fast path: if `val` is a non-pinned local whose value is already
-        // cached in a free physical register, claim that register directly
-        // without reloading from memory!
+        // Fast path: if `val` is a non-pinned local or a wide/float constant
+        // already cached in a free physical register, claim that register
+        // directly without reloading from memory or the constant pool.
         if let Val::Local(local) = val {
             if self.frame.pinned_reg(local.index).is_none() {
                 if let Some(cached) = self.local_cache.find(local.index, local.ty, &self.regalloc) {
@@ -430,6 +473,29 @@ impl<'a> CodeGenContext<'a, Emission> {
                             masm.mov(writable!(r), RegImm::reg(cached), local.ty.try_into()?)?;
                             return Ok(TypedReg::new(local.ty, r));
                         }
+                    }
+                }
+            }
+        } else if let Some((bits, ty)) = match val {
+            Val::F64(v) => Some((v.bits(), WasmValType::F64)),
+            Val::F32(v) => Some((v.bits() as u64, WasmValType::F32)),
+            Val::I64(v) if i32::try_from(v).is_err() => Some((v as u64, WasmValType::I64)),
+            _ => None,
+        } {
+            if let Some(cached) = self.local_cache.find_const(bits, ty, &self.regalloc) {
+                match named {
+                    None => {
+                        let r = self.reg(cached, masm)?;
+                        return Ok(TypedReg::new(ty, r));
+                    }
+                    Some(dst) if dst == cached => {
+                        let r = self.reg(dst, masm)?;
+                        return Ok(TypedReg::new(ty, r));
+                    }
+                    Some(dst) => {
+                        let r = self.reg(dst, masm)?;
+                        masm.mov(writable!(r), RegImm::reg(cached), ty.try_into()?)?;
+                        return Ok(TypedReg::new(ty, r));
                     }
                 }
             }

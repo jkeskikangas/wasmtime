@@ -676,7 +676,16 @@ impl Masm for MacroAssembler {
         match (rhs, dst) {
             (RegImm::Imm(imm), _) => {
                 if let Some(v) = imm.to_i32() {
-                    self.asm.mul_ir(v, dst, size);
+                    if v > 1 && (v as u32).is_power_of_two() {
+                        self.asm.shift_ir(
+                            (v as u32).trailing_zeros() as u8,
+                            dst,
+                            ShiftKind::Shl,
+                            size,
+                        );
+                    } else {
+                        self.asm.mul_ir(v, dst, size);
+                    }
                 } else {
                     self.with_scratch::<IntScratch, _>(|masm, scratch| {
                         masm.load_constant(&imm, scratch.writable(), size)?;
