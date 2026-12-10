@@ -137,7 +137,7 @@ impl TargetIsa for X64 {
         } else {
             (false, false)
         };
-        let (mem0_base_reg, pinned, local_get_counts) = select_pinned_regs(
+        let (mem0_base_reg, pinned, local_get_counts, zero_init_locals) = select_pinned_regs(
             &frame,
             body.clone(),
             &[regs::rbx(), regs::r12(), regs::r13(), regs::r15()],
@@ -158,6 +158,7 @@ impl TargetIsa for X64 {
         frame.set_mem0_base_reg(mem0_base_reg);
         frame.set_pinned_locals(pinned);
         frame.set_local_get_counts(local_get_counts);
+        frame.set_zero_init_locals(zero_init_locals);
         let regalloc = RegAlloc::from(gpr, fpr);
         let codegen_context = CodeGenContext::new(regalloc, stack, frame, &vmoffsets);
         let codegen = CodeGen::new(
@@ -222,16 +223,46 @@ fn select_pinned_regs(
     Option<Reg>,
     SmallVec<[(u32, Reg, WasmValType); 8]>,
     SmallVec<[u8; 64]>,
+    Option<SmallVec<[u32; 16]>>,
 ) {
     let num_locals = frame.wasm_locals_len();
     if (candidate_gprs.is_empty() && candidate_fprs.is_empty())
         || (num_locals == 0 && !can_cache_mem0)
     {
-        return (None, SmallVec::new(), SmallVec::new());
+        return (None, SmallVec::new(), SmallVec::new(), None);
     }
 
+    let num_params = frame.num_wasm_params() as usize;
     let mut scores: SmallVec<[u32; 32]> = smallvec![0u32; num_locals];
     let mut get_counts: SmallVec<[u8; 64]> = smallvec![0u8; num_locals];
+    // Definite-assignment tracking: `assigned_depth[i] <= ctrl_depth` means
+    // local `i` has definitely been written on every path reaching the current
+    // point. Parameters are assigned at entry (`0`); defined locals start
+    // unassigned (`u16::MAX`).
+    let mut assigned_depth: SmallVec<[u16; 64]> = smallvec![u16::MAX; num_locals];
+    for d in &mut assigned_depth[..num_params.min(num_locals)] {
+        *d = 0;
+    }
+    let mut needs_zero: SmallVec<[bool; 64]> = smallvec![false; num_locals];
+    // Always zero-initialize non-scalar (GC/reference) defined locals so stack
+    // maps never observe uninitialized slots.
+    for idx in num_params..num_locals {
+        let ty = frame.get_wasm_local_prologue(idx as u32).ty;
+        if !matches!(
+            ty,
+            WasmValType::I32
+                | WasmValType::I64
+                | WasmValType::F32
+                | WasmValType::F64
+                | WasmValType::V128
+        ) {
+            needs_zero[idx] = true;
+        }
+    }
+    let mut assigned_undo: SmallVec<[u32; 64]> = SmallVec::new();
+    let mut undo_marks: SmallVec<[usize; 32]> = SmallVec::new();
+    let mut ctrl_depth: u16 = 0;
+
     let mut loop_stack: SmallVec<[bool; 32]> = SmallVec::new();
     let mut loop_depth: u32 = 0;
     let mut call_weight: u32 = 0;
@@ -242,33 +273,64 @@ fn select_pinned_regs(
     let mut ops = OperatorsReader::new(body);
     while !ops.eof() {
         let Ok(op) = ops.read() else {
-            return (None, SmallVec::new(), SmallVec::new());
+            return (None, SmallVec::new(), SmallVec::new(), None);
         };
         let w = 1u32 << loop_depth.min(4);
         match op {
-            Operator::TryTable { .. } => return (None, SmallVec::new(), SmallVec::new()),
+            Operator::TryTable { .. } => return (None, SmallVec::new(), SmallVec::new(), None),
             Operator::Loop { .. } => {
                 loop_stack.push(true);
                 loop_depth += 1;
+                undo_marks.push(assigned_undo.len());
+                ctrl_depth = ctrl_depth.saturating_add(1);
             }
             Operator::Block { .. } | Operator::If { .. } => {
                 loop_stack.push(false);
+                undo_marks.push(assigned_undo.len());
+                ctrl_depth = ctrl_depth.saturating_add(1);
+            }
+            Operator::Else => {
+                let mark = undo_marks.last().copied().unwrap_or(0);
+                while assigned_undo.len() > mark {
+                    let idx = assigned_undo.pop().unwrap() as usize;
+                    assigned_depth[idx] = u16::MAX;
+                }
             }
             Operator::End => {
                 if loop_stack.pop() == Some(true) {
                     loop_depth = loop_depth.saturating_sub(1);
                 }
+                if let Some(mark) = undo_marks.pop() {
+                    while assigned_undo.len() > mark {
+                        let idx = assigned_undo.pop().unwrap() as usize;
+                        assigned_depth[idx] = u16::MAX;
+                    }
+                }
+                ctrl_depth = ctrl_depth.saturating_sub(1);
             }
             Operator::LocalGet { local_index } => {
-                if let Some(c) = get_counts.get_mut(local_index as usize) {
+                let idx = local_index as usize;
+                if let Some(&d) = assigned_depth.get(idx) {
+                    if d > ctrl_depth {
+                        needs_zero[idx] = true;
+                    }
+                }
+                if let Some(c) = get_counts.get_mut(idx) {
                     *c = c.saturating_add(1).min(2);
                 }
-                if let Some(s) = scores.get_mut(local_index as usize) {
+                if let Some(s) = scores.get_mut(idx) {
                     *s = s.saturating_add(w);
                 }
             }
             Operator::LocalSet { local_index } | Operator::LocalTee { local_index } => {
-                if let Some(s) = scores.get_mut(local_index as usize) {
+                let idx = local_index as usize;
+                if let Some(d) = assigned_depth.get_mut(idx) {
+                    if *d == u16::MAX && ctrl_depth < u16::MAX {
+                        *d = ctrl_depth;
+                        assigned_undo.push(local_index);
+                    }
+                }
+                if let Some(s) = scores.get_mut(idx) {
                     *s = s.saturating_add(w);
                 }
             }
@@ -397,5 +459,12 @@ fn select_pinned_regs(
     for ((_, idx, ty), &reg) in top_fpr.into_iter().zip(candidate_fprs.iter()) {
         result.push((idx, reg, ty));
     }
-    (mem0_base_reg, result, get_counts)
+    // Collect non-pinned defined locals that may be read before assignment.
+    let mut zero_init = SmallVec::new();
+    for idx in num_params..num_locals {
+        if needs_zero[idx] && !result.iter().any(|&(p_idx, _, _)| p_idx == idx as u32) {
+            zero_init.push(idx as u32);
+        }
+    }
+    (mem0_base_reg, result, get_counts, Some(zero_init))
 }

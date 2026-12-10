@@ -115,6 +115,12 @@ pub(crate) struct Frame<P: CodeGenPhase> {
     /// Per-local saturated `local.get` counts (0, 1, or 2+) from the pre-scan.
     /// Empty if the pre-scan was skipped.
     local_get_counts: SmallVec<[u8; 64]>,
+
+    /// Defined local indices that may be read before being assigned (or hold GC
+    /// references) and therefore require zero-initialization in the prologue.
+    /// `None` means the pre-scan did not run and the entire `defined_locals_range`
+    /// must be zeroed.
+    zero_init_locals: Option<SmallVec<[u32; 16]>>,
 }
 
 impl Frame<Prologue> {
@@ -185,6 +191,7 @@ impl Frame<Prologue> {
             pinned_locals: SmallVec::new(),
             mem0_base_reg: None,
             local_get_counts: SmallVec::new(),
+            zero_init_locals: None,
         })
     }
 
@@ -229,6 +236,17 @@ impl Frame<Prologue> {
         self.local_get_counts = counts;
     }
 
+    /// Record the subset of defined locals that require prologue zero-initialization.
+    pub fn set_zero_init_locals(&mut self, locals: Option<SmallVec<[u32; 16]>>) {
+        self.zero_init_locals = locals;
+    }
+
+    /// Returns the subset of defined locals that require prologue zero-init, or
+    /// `None` if the full `defined_locals_range` must be zeroed.
+    pub fn zero_init_locals(&self) -> Option<&[u32]> {
+        self.zero_init_locals.as_deref()
+    }
+
     /// Returns an iterator over all the [`LocalSlot`]s in the frame, including
     /// the [`SpecialLocals`].
     pub fn locals(&self) -> impl Iterator<Item = &LocalSlot> {
@@ -249,6 +267,7 @@ impl Frame<Prologue> {
             pinned_locals: self.pinned_locals,
             mem0_base_reg: self.mem0_base_reg,
             local_get_counts: self.local_get_counts,
+            zero_init_locals: self.zero_init_locals,
         }
     }
 

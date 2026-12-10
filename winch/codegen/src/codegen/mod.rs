@@ -210,7 +210,36 @@ where
         self.copy_stack_gc_refs_to_frame()?;
 
         let defined_locals_range = &self.context.frame.defined_locals_range;
-        self.masm.zero_mem_range(defined_locals_range.as_range())?;
+        let range = defined_locals_range.as_range();
+        if let Some(zero_locals) = self.context.frame.zero_init_locals() {
+            let range_bytes = range.end.saturating_sub(range.start);
+            if zero_locals.is_empty() {
+                // Every defined local is definitely assigned before any read
+                // (or pinned in a register initialized below).
+            } else if zero_locals.len() <= 16 && (zero_locals.len() as u32) * 8 < range_bytes {
+                let to_zero: SmallVec<[u32; 16]> = zero_locals.iter().copied().collect();
+                for idx in to_zero {
+                    let slot = *self.context.frame.get_wasm_local_prologue(idx);
+                    match slot.ty {
+                        WasmValType::I32 | WasmValType::F32 => {
+                            let addr = self.masm.local_address(&slot)?;
+                            self.masm.store(RegImm::i32(0), addr, OperandSize::S32)?;
+                        }
+                        WasmValType::I64 | WasmValType::F64 | WasmValType::Ref(_) => {
+                            let addr = self.masm.local_address(&slot)?;
+                            self.masm.store(RegImm::i64(0), addr, OperandSize::S64)?;
+                        }
+                        WasmValType::V128 => {
+                            self.masm.zero_mem_range(&(slot.offset - 16..slot.offset))?;
+                        }
+                    }
+                }
+            } else {
+                self.masm.zero_mem_range(range)?;
+            }
+        } else {
+            self.masm.zero_mem_range(range)?;
+        }
 
         // Initialize pinned local registers (load parameters from their frame
         // slots; zero-initialize defined locals) and optional cached mem0 base.
