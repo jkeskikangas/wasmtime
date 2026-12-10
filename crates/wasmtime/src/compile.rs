@@ -88,7 +88,8 @@ pub(crate) fn build_module_artifacts<T: FinishedObject>(
     prepare_translation(engine, compiler, &mut translation, &mut types);
     let functions = mem::take(&mut translation.function_body_inputs);
 
-    let compile_inputs = CompileInputs::for_module(&types, &translation, functions);
+    let compile_inputs =
+        CompileInputs::for_module(&types, &translation, functions, tunables.debug_symbols);
     let unlinked_compile_outputs = compile_inputs.compile(engine, &types)?;
     let PreLinkOutput {
         needs_gc_heap,
@@ -310,11 +311,17 @@ impl<'a> CompileInputs<'a> {
         types: &'a ModuleTypesBuilder,
         translation: &'a ModuleTranslation<'a>,
         functions: PrimaryMap<DefinedFuncIndex, FunctionBodyData<'a>>,
+        debug_symbols: bool,
     ) -> Self {
         let mut ret = CompileInputs { inputs: vec![] };
 
         let module_index = StaticModuleIndex::from_u32(0);
-        ret.collect_inputs_in_translations(types, None, [(module_index, translation, functions)]);
+        ret.collect_inputs_in_translations(
+            types,
+            None,
+            [(module_index, translation, functions)],
+            debug_symbols,
+        );
 
         ret
     }
@@ -342,6 +349,7 @@ impl<'a> CompileInputs<'a> {
             types.module_types_builder(),
             Some(wasmtime_environ::EnclosingComponent(&component.component)),
             module_translations,
+            engine.tunables().debug_symbols,
         );
         let tunables = engine.tunables();
 
@@ -484,29 +492,35 @@ impl<'a> CompileInputs<'a> {
                 PrimaryMap<DefinedFuncIndex, FunctionBodyData<'a>>,
             ),
         >,
+        debug_symbols: bool,
     ) {
+        let need_symbols = debug_symbols;
         for (module, translation, functions) in translations {
             for (def_func_index, func_body_data) in functions {
                 self.push_input(move |compiler| {
                     let key = FuncKey::DefinedWasmFunction(module, def_func_index);
                     let func_index = translation.module.func_index(def_func_index);
-                    let symbol = match translation
-                        .debuginfo
-                        .name_section
-                        .func_names
-                        .get(&func_index)
-                    {
-                        Some(name) => format!(
-                            "wasm[{}]::function[{}]::{}",
-                            module.as_u32(),
-                            func_index.as_u32(),
-                            Self::clean_symbol(&name)
-                        ),
-                        None => format!(
-                            "wasm[{}]::function[{}]",
-                            module.as_u32(),
-                            func_index.as_u32()
-                        ),
+                    let symbol = if need_symbols {
+                        match translation
+                            .debuginfo
+                            .name_section
+                            .func_names
+                            .get(&func_index)
+                        {
+                            Some(name) => format!(
+                                "wasm[{}]::function[{}]::{}",
+                                module.as_u32(),
+                                func_index.as_u32(),
+                                Self::clean_symbol(&name)
+                            ),
+                            None => format!(
+                                "wasm[{}]::function[{}]",
+                                module.as_u32(),
+                                func_index.as_u32()
+                            ),
+                        }
+                    } else {
+                        String::new()
                     };
                     let func_body = func_body_data.body.clone();
                     let data = func_body.get_binary_reader();
@@ -521,7 +535,13 @@ impl<'a> CompileInputs<'a> {
                             component,
                             &symbol,
                         )
-                        .with_context(|| format!("failed to compile: {symbol}"))?;
+                        .with_context(|| {
+                            format!(
+                                "failed to compile: wasm[{}]::function[{}]",
+                                module.as_u32(),
+                                func_index.as_u32()
+                            )
+                        })?;
 
                     Ok(CompileOutput {
                         key,
@@ -538,14 +558,24 @@ impl<'a> CompileInputs<'a> {
                     self.push_input(move |compiler| {
                         let key = FuncKey::ArrayToWasmTrampoline(module, def_func_index);
                         let func_index = translation.module.func_index(def_func_index);
-                        let symbol = format!(
-                            "wasm[{}]::array_to_wasm_trampoline[{}]",
-                            module.as_u32(),
-                            func_index.as_u32()
-                        );
+                        let symbol = if need_symbols {
+                            format!(
+                                "wasm[{}]::array_to_wasm_trampoline[{}]",
+                                module.as_u32(),
+                                func_index.as_u32()
+                            )
+                        } else {
+                            String::new()
+                        };
                         let function = compiler
                             .compile_trampoline(Some(translation), key, types, &symbol)
-                            .with_context(|| format!("failed to compile: {symbol}"))?;
+                            .with_context(|| {
+                                format!(
+                                    "failed to compile: wasm[{}]::array_to_wasm_trampoline[{}]",
+                                    module.as_u32(),
+                                    func_index.as_u32()
+                                )
+                            })?;
                         Ok(CompileOutput {
                             key,
                             symbol,

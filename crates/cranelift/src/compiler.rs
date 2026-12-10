@@ -819,17 +819,21 @@ impl wasmtime_environ::Compiler for Compiler {
         // The text builder places the constants after the functions so that it
         // can resolve relocations to them. `ModuleTextBuilder::finish` then
         // moves the constants to `.wasmtime.constants`.
-        let num_constants: usize = funcs
-            .iter()
-            .filter_map(|(_, _, func)| func.constants.as_ref())
-            .map(|constants| constants.offsets.len())
-            .sum();
-        let mut builder = ModuleTextBuilder::new(
-            obj,
-            self,
-            self.isa.text_section_builder(funcs.len() + num_constants),
-            funcs.len(),
-        );
+        let mut num_constants: usize = 0;
+        let mut total_code_bytes: usize = 0;
+        let mut total_relocs: usize = 0;
+        for (_, _, func) in &funcs {
+            if let Some(constants) = func.constants.as_ref() {
+                num_constants += constants.offsets.len();
+                total_code_bytes += constants.buffer.data().len();
+                total_relocs += constants.refs.len();
+            }
+            total_code_bytes += func.buffer.data().len() + func.alignment as usize;
+            total_relocs += func.buffer.relocs().len();
+        }
+        let mut text_builder = self.isa.text_section_builder(funcs.len() + num_constants);
+        text_builder.reserve_code(total_code_bytes, total_relocs);
+        let mut builder = ModuleTextBuilder::new(obj, self, text_builder, funcs.len());
         if self.linkopts.force_jump_veneers {
             builder.force_veneers();
         }

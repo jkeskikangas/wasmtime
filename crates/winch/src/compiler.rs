@@ -1,8 +1,8 @@
 use cranelift_codegen::isa::unwind::UnwindInfoKind;
 use object::write::{Object, SymbolId};
 use std::any::Any;
+use std::cell::RefCell;
 use std::mem;
-use std::sync::Mutex;
 use wasmparser::FuncValidatorAllocations;
 use wasmtime_cranelift::CompiledFunction;
 use wasmtime_environ::component::ComponentTranslation;
@@ -13,20 +13,14 @@ use wasmtime_environ::{
 };
 use winch_codegen::{BuiltinFunctions, CallingConvention, TargetIsa};
 
-/// Function compilation context.
-/// This struct holds information that can be shared globally across
-/// all function compilations.
-struct CompilationContext {
-    /// Validator allocations.
-    allocations: FuncValidatorAllocations,
-    /// Builtin functions available to JIT code.
-    builtins: BuiltinFunctions,
+thread_local! {
+    static THREAD_VALIDATOR_ALLOCS: RefCell<FuncValidatorAllocations> =
+        RefCell::new(FuncValidatorAllocations::default());
 }
 
 pub(crate) struct Compiler {
     isa: Box<dyn TargetIsa>,
     trampolines: NoInlineCompiler,
-    contexts: Mutex<Vec<CompilationContext>>,
     tunables: Tunables,
 }
 
@@ -39,31 +33,18 @@ impl Compiler {
         Self {
             isa,
             trampolines: NoInlineCompiler(trampolines),
-            contexts: Mutex::new(Vec::new()),
             tunables,
         }
     }
 
-    /// Get a compilation context or create a new one if none available.
-    fn get_context(&self, translation: &ModuleTranslation) -> CompilationContext {
-        self.contexts.lock().unwrap().pop().unwrap_or_else(|| {
-            let pointer_size = self.isa.pointer_bytes();
-            let vmoffsets = VMOffsets::new(pointer_size, &translation.module);
-            CompilationContext {
-                allocations: Default::default(),
-                builtins: BuiltinFunctions::new(
-                    &vmoffsets,
-                    self.isa.wasmtime_call_conv(),
-                    CallingConvention::Default,
-                ),
-            }
-        })
+    fn take_validator_allocs() -> FuncValidatorAllocations {
+        THREAD_VALIDATOR_ALLOCS.with(|cell| mem::take(&mut *cell.borrow_mut()))
     }
 
-    /// Save a compilation context.
-    fn save_context(&self, mut context: CompilationContext, allocs: FuncValidatorAllocations) {
-        context.allocations = allocs;
-        self.contexts.lock().unwrap().push(context);
+    fn return_validator_allocs(allocs: FuncValidatorAllocations) {
+        THREAD_VALIDATOR_ALLOCS.with(|cell| {
+            *cell.borrow_mut() = allocs;
+        });
     }
 
     /// Emit unwind info into the [`CompiledFunction`].
@@ -132,8 +113,14 @@ impl wasmtime_environ::Compiler for Compiler {
         let FunctionBodyData {
             body, validator, ..
         } = data;
-        let mut context = self.get_context(translation);
-        let mut validator = validator.into_validator(mem::take(&mut context.allocations));
+        let pointer_size = self.isa.pointer_bytes();
+        let vmoffsets = VMOffsets::new(pointer_size, &translation.module);
+        let mut builtins = BuiltinFunctions::new(
+            &vmoffsets,
+            self.isa.wasmtime_call_conv(),
+            CallingConvention::Default,
+        );
+        let mut validator = validator.into_validator(Self::take_validator_allocs());
         let func = self
             .isa
             .compile_function(
@@ -141,12 +128,12 @@ impl wasmtime_environ::Compiler for Compiler {
                 &body,
                 translation,
                 types,
-                &mut context.builtins,
+                &mut builtins,
                 &mut validator,
                 &self.tunables,
             )
             .map_err(|e| CompileError::Codegen(format!("{e:?}")));
-        self.save_context(context, validator.into_allocations());
+        Self::return_validator_allocs(validator.into_allocations());
         let (mut func, needs_gc_heap) = func?;
 
         let reader = body.get_binary_reader();

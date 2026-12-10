@@ -1038,6 +1038,11 @@ pub trait TextSectionBuilder {
     /// relocation.
     fn write(&mut self, offset: u64, data: &[u8]);
 
+    /// Pre-reserves capacity for `bytes` of machine code and `relocs`
+    /// relocation fixup records to avoid repeated reallocations when linking
+    /// large modules.
+    fn reserve_code(&mut self, _bytes: usize, _relocs: usize) {}
+
     /// Completes this text section, filling out any final details, and returns
     /// the bytes of the text section.
     fn finish(&mut self, ctrl_plane: &mut ControlPlane) -> Vec<u8>;

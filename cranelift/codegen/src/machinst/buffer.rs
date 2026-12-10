@@ -2585,6 +2585,11 @@ impl<I: VCodeInst> TextSectionBuilder for MachTextSectionBuilder<I> {
         self.buf.data[offset.try_into().unwrap()..][..data.len()].copy_from_slice(data);
     }
 
+    fn reserve_code(&mut self, bytes: usize, relocs: usize) {
+        self.buf.data.reserve(bytes);
+        self.buf.fixup_records.reserve(relocs);
+    }
+
     fn finish(&mut self, ctrl_plane: &mut ControlPlane) -> Vec<u8> {
         // Double-check all functions were pushed.
         assert_eq!(self.next_func, self.buf.label_offsets.len());
