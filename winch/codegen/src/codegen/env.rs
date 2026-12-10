@@ -375,12 +375,11 @@ impl<'a, 'translation, 'data, P: PtrSize> FuncEnv<'a, 'translation, 'data, P> {
                 if self.resolved_callees.contains_key(idx) {
                     Ok(self.resolved_callees.get(idx).unwrap())
                 } else {
-                    let types = self.translation.get_types();
-                    let types = types.as_ref();
-                    let ty = types[types.core_function_at(idx.as_u32())].unwrap_func();
-                    let converter = TypeConverter::new(self.translation, self.types);
-                    let ty = converter.convert_func_type(&ty)?;
-                    let sig = wasm_sig::<A>(&ty)?;
+                    let sig_index = self.translation.module.functions[*idx]
+                        .signature
+                        .unwrap_module_type_index();
+                    let ty = self.types[sig_index].unwrap_func();
+                    let sig = wasm_sig::<A>(ty)?;
                     self.resolved_callees.insert(*idx, sig);
                     Ok(self.resolved_callees.get(idx).unwrap())
                 }

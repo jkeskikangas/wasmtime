@@ -1142,7 +1142,14 @@ impl<'a> CodeGenContext<'a, Emission> {
                     .push(Val::f32(Ieee32::from(f32::from_bits(v as u32))));
                 return Ok(());
             }
-            Some(Val::Local(local)) if self.frame.pinned_reg(local.index).is_none() => {
+            Some(Val::Local(local)) => {
+                if let Some(pinned) = self.frame.pinned_reg(local.index) {
+                    self.stack.pop();
+                    let dst = self.reg_for_type(dst_ty, masm)?;
+                    emit(masm, dst, pinned, dst_size)?;
+                    self.stack.push(TypedReg::new(dst_ty, dst).into());
+                    return Ok(());
+                }
                 if let Some(cached) = self.local_cache.find(local.index, local.ty, &self.regalloc) {
                     self.stack.pop();
                     let dst = self.reg_for_type(dst_ty, masm)?;
