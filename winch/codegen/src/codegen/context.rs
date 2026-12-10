@@ -1427,24 +1427,25 @@ impl<'a> CodeGenContext<'a, Emission> {
         Self::spill_impl(&mut self.stack, &mut self.regalloc, &self.frame, masm)
     }
 
-    /// Spill only live registers and GC references in `stack[..len - keep_top]`,
-    /// leaving non-GC `Val::Local` and scalar constants unspilled.
+    /// Spill only up through the highest live register, existing memory slot,
+    /// or GC reference in `stack[..len - keep_top]`, leaving any trailing
+    /// non-GC `Val::Local` and scalar constants unspilled while preserving
+    /// strictly monotonic `Val::Memory` stack offsets.
     pub fn spill_regs_and_gc_refs<M: MacroAssembler>(
         &mut self,
         masm: &mut M,
         keep_top: usize,
     ) -> Result<()> {
         let spill_end = self.stack.len().saturating_sub(keep_top);
-        for v in &mut self.stack.inner_mut()[..spill_end] {
-            let keep = match *v {
+        let slice = &mut self.stack.inner_mut()[..spill_end];
+        let last_must_spill = slice.iter().rposition(|v| {
+            !matches!(
+                *v,
                 Val::Local(_) | Val::I32(_) | Val::I64(_) | Val::F32(_) | Val::F64(_)
-                    if !v.needs_stack_map() =>
-                {
-                    true
-                }
-                _ => false,
-            };
-            if !keep {
+            ) || v.needs_stack_map()
+        });
+        if let Some(last) = last_must_spill {
+            for v in &mut slice[..=last] {
                 Self::spill_val(v, &mut self.regalloc, &self.frame, masm)?;
             }
         }
@@ -1464,19 +1465,19 @@ impl<'a> CodeGenContext<'a, Emission> {
         let len = self.stack.len();
         let arg_start = len.saturating_sub(arg_count);
 
-        // Below the call arguments, only live registers and GC references need
-        // spilling; non-GC locals (pinned locals are saved/reloaded around the
-        // call in `FnCall::emit`) and scalar constants are preserved across calls.
-        for v in &mut self.stack.inner_mut()[..arg_start] {
-            let keep = match *v {
+        // Below the call arguments, spill through the highest live register,
+        // existing memory slot, or GC reference so `Val::Memory` stack offsets
+        // remain strictly monotonic; trailing non-GC locals and constants stay
+        // unspilled across calls.
+        let prefix = &mut self.stack.inner_mut()[..arg_start];
+        let last_must_spill = prefix.iter().rposition(|v| {
+            !matches!(
+                *v,
                 Val::Local(_) | Val::I32(_) | Val::I64(_) | Val::F32(_) | Val::F64(_)
-                    if !v.needs_stack_map() =>
-                {
-                    true
-                }
-                _ => false,
-            };
-            if !keep {
+            ) || v.needs_stack_map()
+        });
+        if let Some(last) = last_must_spill {
+            for v in &mut prefix[..=last] {
                 Self::spill_val(v, &mut self.regalloc, &self.frame, masm)?;
             }
         }
