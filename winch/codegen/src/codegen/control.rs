@@ -518,7 +518,7 @@ impl ControlStackFrame {
                     let top = context.without::<Result<TypedReg>, _, _>(
                         self.params::<M>()?.regs(),
                         masm,
-                        |cx, masm| cx.pop_to_reg(masm, None),
+                        |cx, masm| cx.pop_to_reg_readonly(masm),
                     )??;
                     self.init(masm, context)?;
                     masm.branch(

@@ -2174,7 +2174,7 @@ where
                 let top = self.context.without::<Result<TypedReg>, M, _>(
                     frame.results::<M>()?.regs(),
                     self.masm,
-                    |ctx, masm| ctx.pop_to_reg(masm, None),
+                    |ctx, masm| ctx.pop_to_reg_readonly(masm),
                 )??;
                 (
                     IntCmpKind::Ne,

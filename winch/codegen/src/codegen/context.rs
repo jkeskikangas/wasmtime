@@ -349,6 +349,18 @@ impl<'a> CodeGenContext<'a, Emission> {
         Ok(r)
     }
 
+    /// Request a specific register without invalidating its `LocalRegCache`
+    /// entry. Caller MUST NOT modify the register's contents.
+    pub fn reg_preserving_cache<M: MacroAssembler>(
+        &mut self,
+        named: Reg,
+        masm: &mut M,
+    ) -> Result<Reg> {
+        self.regalloc.reg(named, |regalloc| {
+            Self::spill_impl(&mut self.stack, regalloc, &self.frame, masm)
+        })
+    }
+
     /// Allocate a register for the given WebAssembly type.
     pub fn reg_for_type<M: MacroAssembler>(
         &mut self,
@@ -523,6 +535,68 @@ impl<'a> CodeGenContext<'a, Emission> {
             }
         }
 
+        Ok(TypedReg::new(val.ty(), reg))
+    }
+
+    /// Pop the top value into a register for a **read-only** consumer (such as
+    /// `cmp`, `test`, `ucomisd`, or `store` source) that will NOT modify the
+    /// returned register. Preserves `LocalRegCache` on hits and populates it on
+    /// local/wide-constant loads so subsequent reads in the same block or
+    /// branch fallthrough avoid reloading from the stack frame.
+    pub fn pop_to_reg_readonly<M: MacroAssembler>(&mut self, masm: &mut M) -> Result<TypedReg> {
+        if let Some(dst) = self.stack.pop_reg() {
+            return Ok(dst);
+        }
+
+        let val = self.stack.pop().expect("a value at stack top");
+        if let Val::Local(local) = val {
+            if self.frame.pinned_reg(local.index).is_none()
+                && matches!(
+                    local.ty,
+                    WasmValType::I32 | WasmValType::I64 | WasmValType::F32 | WasmValType::F64
+                )
+            {
+                if let Some(cached) = self.local_cache.find(local.index, local.ty, &self.regalloc) {
+                    let r = self.reg_preserving_cache(cached, masm)?;
+                    return Ok(TypedReg::new(local.ty, r));
+                }
+                let reg = self.reg_for_type(local.ty, masm)?;
+                self.move_val_to_reg(&val, reg, masm)?;
+                self.local_cache.set(reg, local.index, local.ty);
+                return Ok(TypedReg::new(local.ty, reg));
+            }
+        } else if let Some((bits, ty)) = match val {
+            Val::F64(v) => Some((v.bits(), WasmValType::F64)),
+            Val::F32(v) => Some((v.bits() as u64, WasmValType::F32)),
+            Val::I64(v) if i32::try_from(v).is_err() => Some((v as u64, WasmValType::I64)),
+            _ => None,
+        } {
+            if let Some(cached) = self.local_cache.find_const(bits, ty, &self.regalloc) {
+                let r = self.reg_preserving_cache(cached, masm)?;
+                return Ok(TypedReg::new(ty, r));
+            }
+            let reg = self.reg_for_type(ty, masm)?;
+            self.move_val_to_reg(&val, reg, masm)?;
+            self.local_cache.set_const(reg, bits, ty);
+            return Ok(TypedReg::new(ty, reg));
+        }
+
+        let reg = self.reg_for_type(val.ty(), masm)?;
+        if val.is_mem() {
+            let mem = val.unwrap_mem();
+            let curr_offset = masm.sp_offset()?.as_u32();
+            let slot_offset = mem.slot.offset.as_u32();
+            ensure!(
+                curr_offset == slot_offset,
+                CodeGenError::invalid_sp_offset(),
+            );
+            masm.pop(writable!(reg), val.ty().try_into()?)?;
+        } else {
+            self.move_val_to_reg(&val, reg, masm)?;
+            if val.is_reg() {
+                self.free_reg(val.unwrap_reg());
+            }
+        }
         Ok(TypedReg::new(val.ty(), reg))
     }
 
@@ -1690,8 +1764,8 @@ impl<'a> CodeGenContext<'a, Emission> {
     ) -> Result<(IntCmpKind, TypedReg, PendingCmpRhs)> {
         self.without(excluded_regs, masm, |cx, masm| {
             if cmp.is_float {
-                let rhs = cx.pop_to_reg(masm, None)?;
-                let lhs = cx.pop_to_reg(masm, None)?;
+                let rhs = cx.pop_to_reg_readonly(masm)?;
+                let lhs = cx.pop_to_reg_readonly(masm)?;
                 if cmp.swap_float {
                     return Ok((cmp.kind, rhs, PendingCmpRhs::RegImm(RegImm::reg(lhs.reg))));
                 } else {
@@ -1699,7 +1773,7 @@ impl<'a> CodeGenContext<'a, Emission> {
                 }
             }
             if cmp.is_eqz {
-                let lhs = cx.pop_to_reg(masm, None)?;
+                let lhs = cx.pop_to_reg_readonly(masm)?;
                 let rhs = match cmp.size {
                     OperandSize::S32 => RegImm::i32(0),
                     OperandSize::S64 => RegImm::i64(0),
@@ -1714,19 +1788,19 @@ impl<'a> CodeGenContext<'a, Emission> {
                 _ => unreachable!(),
             };
             if let Some(imm) = rhs_imm {
-                let lhs = cx.pop_to_reg(masm, None)?;
+                let lhs = cx.pop_to_reg_readonly(masm)?;
                 return Ok((cmp.kind, lhs, PendingCmpRhs::RegImm(imm)));
             }
 
             if masm.supports_mem_operands() {
                 if let Some(Val::Local(local)) = cx.stack.peek().copied() {
                     cx.stack.pop();
-                    let lhs = cx.pop_to_reg(masm, None)?;
+                    let lhs = cx.pop_to_reg_readonly(masm)?;
                     return Ok((cmp.kind, lhs, PendingCmpRhs::Local(local.index)));
                 }
             }
 
-            let rhs = cx.pop_to_reg(masm, None)?;
+            let rhs = cx.pop_to_reg_readonly(masm)?;
             let lhs_imm = match cmp.size {
                 OperandSize::S32 => cx.pop_i32_const().map(RegImm::i32),
                 OperandSize::S64 => cx.pop_i64_const().map(RegImm::i64),
@@ -1747,7 +1821,7 @@ impl<'a> CodeGenContext<'a, Emission> {
                 }
             }
 
-            let lhs = cx.pop_to_reg(masm, None)?;
+            let lhs = cx.pop_to_reg_readonly(masm)?;
             Ok((cmp.kind, lhs, PendingCmpRhs::RegImm(RegImm::reg(rhs.reg))))
         })?
     }
