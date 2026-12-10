@@ -90,6 +90,15 @@ pub struct Compiler {
     cache_store: Option<Arc<dyn CacheStore>>,
     clif_dir: Option<path::PathBuf>,
     pub(crate) wmemcheck: bool,
+    array_to_wasm_cache: std::sync::RwLock<
+        HashMap<
+            (
+                Vec<wasmtime_environ::WasmValType>,
+                Vec<wasmtime_environ::WasmValType>,
+            ),
+            Arc<CompiledFunction>,
+        >,
+    >,
 }
 
 impl Drop for Compiler {
@@ -147,6 +156,7 @@ impl Compiler {
             cache_store,
             clif_dir,
             wmemcheck,
+            array_to_wasm_cache: Default::default(),
         }
     }
 
@@ -674,17 +684,46 @@ impl wasmtime_environ::Compiler for Compiler {
                     let func_ref = translation.module.functions[func_index].func_ref;
                     offsets.func_refs().at(func_ref)
                 });
-                self.array_to_wasm_trampoline(
+                let func_ty = types[sig].unwrap_func();
+                let callee_key = FuncKey::DefinedWasmFunction(module_index, def_func_index);
+                let can_cache = record.is_none()
+                    && !self.tunables.debug_guest
+                    && !self.tunables.debug_native
+                    && self.clif_dir.is_none();
+                let cache_key =
+                    can_cache.then(|| (func_ty.params().to_vec(), func_ty.results().to_vec()));
+                if let Some(ref ck) = cache_key {
+                    if let Some(template) =
+                        self.array_to_wasm_cache.read().unwrap().get(ck).cloned()
+                    {
+                        return Ok(CompiledFunctionBody {
+                            code: box_dyn_any_compiled_function(
+                                template.clone_retargeted(callee_key),
+                            ),
+                            needs_gc_heap: false,
+                        });
+                    }
+                }
+                let body = self.array_to_wasm_trampoline(
                     key,
-                    FuncKey::DefinedWasmFunction(module_index, def_func_index),
-                    types[sig].unwrap_func(),
+                    callee_key,
+                    func_ty,
                     symbol,
                     wasmtime_environ::VMCONTEXT_MAGIC,
                     record,
                     |alias_regions, _pointer_type, cursor, vmctx| {
                         alias_regions.vmctx().store_context().load(cursor, vmctx)
                     },
-                )
+                )?;
+                if let Some(ck) = cache_key {
+                    if let Some(compiled) = body.code.downcast_ref::<CompiledFunction>() {
+                        let mut cache = self.array_to_wasm_cache.write().unwrap();
+                        cache
+                            .entry(ck)
+                            .or_insert_with(|| Arc::new(compiled.clone_retargeted(callee_key)));
+                    }
+                }
+                Ok(body)
             }
 
             FuncKey::WasmToArrayTrampoline(ty) => {
@@ -811,6 +850,7 @@ impl wasmtime_environ::Compiler for Compiler {
         let mut breakpoint_table: Vec<(StaticModuleIndex, ModulePC, Range<u32>)> = Vec::new();
         let mut nop_units = None;
 
+        let mut trap_buf = Vec::new();
         let mut ret = Vec::with_capacity(funcs.len());
         for (i, (sym, _key, func)) in funcs.iter().enumerate() {
             let (sym_id, range) = builder.append_func(&sym, func, |idx| resolve_reloc(i, idx));
@@ -827,10 +867,9 @@ impl wasmtime_environ::Compiler for Compiler {
                 func.buffer.user_stack_maps(),
             );
 
-            traps.push(
-                range.clone(),
-                &func.traps(&self.tunables).collect::<Vec<_>>(),
-            );
+            trap_buf.clear();
+            trap_buf.extend(func.traps(&self.tunables));
+            traps.push(range.clone(), &trap_buf);
             clif_to_env_exception_tables(
                 &mut exception_tables,
                 range.clone(),
@@ -1044,6 +1083,7 @@ impl wasmtime_environ::Compiler for Compiler {
 
     fn release_caches(&self) {
         *self.contexts.lock().unwrap() = Vec::new();
+        self.array_to_wasm_cache.write().unwrap().clear();
     }
 }
 

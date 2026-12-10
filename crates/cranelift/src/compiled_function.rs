@@ -100,6 +100,38 @@ impl CompiledFunction {
         this
     }
 
+    /// Clones a compiled `ArrayToWasmTrampoline` template and retargets its
+    /// `DefinedWasmFunction` entry in `name_map` to `new_callee`.
+    pub fn clone_retargeted(&self, new_callee: FuncKey) -> Self {
+        let mut name_map = self.name_map.clone();
+        let (new_ns, new_idx) = new_callee.into_raw_parts();
+        for name in name_map.values_mut() {
+            if matches!(
+                FuncKey::from_raw_parts(name.namespace, name.index),
+                FuncKey::DefinedWasmFunction(..)
+            ) {
+                name.namespace = new_ns;
+                name.index = new_idx;
+            }
+        }
+        Self {
+            buffer: self.buffer.clone(),
+            constants: self.constants.clone(),
+            name_map,
+            alignment: self.alignment,
+            metadata: CompiledFunctionMetadata {
+                address_map: self.metadata.address_map.clone(),
+                unwind_info: self.metadata.unwind_info.clone(),
+                cfa_unwind_info: self.metadata.cfa_unwind_info.clone(),
+                value_labels_ranges: self.metadata.value_labels_ranges.clone(),
+                start_srcloc: self.metadata.start_srcloc,
+                end_srcloc: self.metadata.end_srcloc,
+            },
+            debug_slot_descriptor: None,
+            breakpoint_patch_points: Vec::new(),
+        }
+    }
+
     /// Finalize breakpoint patches: edit the buffer to have NOPs by
     /// default, and place patch data in the debug breakpoint data
     /// tables.

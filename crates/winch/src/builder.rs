@@ -15,7 +15,9 @@ struct Builder {
 
 pub fn builder(triple: Option<Triple>) -> Result<Box<dyn CompilerBuilder>> {
     let inner = IsaBuilder::new(triple.clone(), |triple| isa::lookup(triple))?;
-    let cranelift = wasmtime_cranelift::builder(triple)?;
+    let mut cranelift = wasmtime_cranelift::builder(triple)?;
+    let _ = cranelift.set("opt_level", "none");
+    let _ = cranelift.set("regalloc_algorithm", "single_pass");
     Ok(Box::new(Builder {
         inner,
         cranelift,
