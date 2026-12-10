@@ -1365,13 +1365,7 @@ impl Assembler {
     }
 
     /// Compare register with memory operand.
-    pub fn cmp_mr(
-        &mut self,
-        src1: Reg,
-        src2: &Address,
-        size: OperandSize,
-        flags: MemFlagsData,
-    ) {
+    pub fn cmp_mr(&mut self, src1: Reg, src2: &Address, size: OperandSize, flags: MemFlagsData) {
         let mem = Self::to_synthetic_amode(src2, flags);
         let inst = match size {
             OperandSize::S32 => asm::inst::cmpl_rm::new(src1, mem).into(),

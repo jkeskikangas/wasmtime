@@ -109,6 +109,7 @@ where
         }
 
         for catch in info.catches {
+            self.context.local_cache.clear();
             self.masm.bind(catch.landing_pad)?;
 
             self.context.reachable = true;

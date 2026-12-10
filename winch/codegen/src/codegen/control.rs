@@ -463,6 +463,7 @@ impl ControlStackFrame {
         // When restoring reachability we ensure that the MacroAssembler offset
         // is set to match the expectations of the target branch, similar to how
         // the machine stack pointer was adjusted at jump sites.
+        context.local_cache.clear();
         masm.reset_stack_pointer(state.target_offset)?;
         // We use the base length, because this function is assumed to be called
         // *before* pushing any results to the value stack. This way, any excess
@@ -533,6 +534,7 @@ impl ControlStackFrame {
             }
             Block { .. } => self.init(masm, context),
             Loop { head, .. } => {
+                context.local_cache.clear();
                 self.init(masm, context)?;
                 masm.bind(head)?;
                 Ok(())
@@ -580,6 +582,7 @@ impl ControlStackFrame {
                 ..
             } => {
                 // Bind the else branch.
+                context.local_cache.clear();
                 masm.bind(*cont)?;
 
                 // Push the abi results to the value stack, so that they are
@@ -649,6 +652,7 @@ impl ControlStackFrame {
         masm: &mut M,
         context: &mut CodeGenContext<Emission>,
     ) -> Result<()> {
+        context.local_cache.clear();
         self.push_abi_results(context, masm)?;
         self.bind_exit_label(masm)
     }

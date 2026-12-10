@@ -1512,7 +1512,12 @@ pub(crate) trait MacroAssembler {
 
     /// Construct an indexed address `base + index + offset`, if supported by
     /// the target ISA.
-    fn address_at_reg_indexed(&self, _base: Reg, _index: Reg, _offset: i32) -> Option<Self::Address> {
+    fn address_at_reg_indexed(
+        &self,
+        _base: Reg,
+        _index: Reg,
+        _offset: i32,
+    ) -> Option<Self::Address> {
         None
     }
 

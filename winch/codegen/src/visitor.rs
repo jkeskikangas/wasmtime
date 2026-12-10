@@ -12,12 +12,12 @@ use crate::codegen::{
 };
 use crate::masm::{
     AtomicWaitKind, DivKind, Extend, ExtractLaneKind, FloatBinOp, FloatCmpKind, IntBinOp,
-    IntCmpKind, LoadKind,
-    MacroAssembler, MulWideKind, OperandSize, RegImm, RemKind, ReplaceLaneKind, RmwOp,
-    RoundingMode, SPOffset, ShiftKind, Signed, SplatKind, SplatLoadKind, StoreKind, TruncKind,
-    V128AbsKind, V128AddKind, V128ConvertKind, V128ExtAddKind, V128ExtMulKind, V128ExtendKind,
-    V128LoadExtendKind, V128MaxKind, V128MinKind, V128MulKind, V128NarrowKind, V128NegKind,
-    V128SubKind, V128TruncKind, VectorCompareKind, VectorEqualityKind, Zero,
+    IntCmpKind, LoadKind, MacroAssembler, MulWideKind, OperandSize, RegImm, RemKind,
+    ReplaceLaneKind, RmwOp, RoundingMode, SPOffset, ShiftKind, Signed, SplatKind, SplatLoadKind,
+    StoreKind, TruncKind, V128AbsKind, V128AddKind, V128ConvertKind, V128ExtAddKind,
+    V128ExtMulKind, V128ExtendKind, V128LoadExtendKind, V128MaxKind, V128MinKind, V128MulKind,
+    V128NarrowKind, V128NegKind, V128SubKind, V128TruncKind, VectorCompareKind, VectorEqualityKind,
+    Zero,
 };
 use crate::reg::{Reg, writable};
 use crate::stack::{TypedReg, Val};
@@ -1146,51 +1146,81 @@ where
     }
 
     fn visit_i32_add(&mut self) -> Self::Output {
-        self.context
-            .int_binop_mem(self.masm, IntBinOp::Add, OperandSize::S32, true, |masm, dst, src, size| {
+        self.context.int_binop_mem(
+            self.masm,
+            IntBinOp::Add,
+            OperandSize::S32,
+            true,
+            |masm, dst, src, size| {
                 masm.add(writable!(dst), dst, src, size)?;
                 Ok(TypedReg::i32(dst))
-            })
+            },
+        )
     }
 
     fn visit_i64_add(&mut self) -> Self::Output {
-        self.context
-            .int_binop_mem(self.masm, IntBinOp::Add, OperandSize::S64, true, |masm, dst, src, size| {
+        self.context.int_binop_mem(
+            self.masm,
+            IntBinOp::Add,
+            OperandSize::S64,
+            true,
+            |masm, dst, src, size| {
                 masm.add(writable!(dst), dst, src, size)?;
                 Ok(TypedReg::i64(dst))
-            })
+            },
+        )
     }
 
     fn visit_i32_sub(&mut self) -> Self::Output {
-        self.context
-            .int_binop_mem(self.masm, IntBinOp::Sub, OperandSize::S32, false, |masm, dst, src, size| {
+        self.context.int_binop_mem(
+            self.masm,
+            IntBinOp::Sub,
+            OperandSize::S32,
+            false,
+            |masm, dst, src, size| {
                 masm.sub(writable!(dst), dst, src, size)?;
                 Ok(TypedReg::i32(dst))
-            })
+            },
+        )
     }
 
     fn visit_i64_sub(&mut self) -> Self::Output {
-        self.context
-            .int_binop_mem(self.masm, IntBinOp::Sub, OperandSize::S64, false, |masm, dst, src, size| {
+        self.context.int_binop_mem(
+            self.masm,
+            IntBinOp::Sub,
+            OperandSize::S64,
+            false,
+            |masm, dst, src, size| {
                 masm.sub(writable!(dst), dst, src, size)?;
                 Ok(TypedReg::i64(dst))
-            })
+            },
+        )
     }
 
     fn visit_i32_mul(&mut self) -> Self::Output {
-        self.context
-            .int_binop_mem(self.masm, IntBinOp::Mul, OperandSize::S32, true, |masm, dst, src, size| {
+        self.context.int_binop_mem(
+            self.masm,
+            IntBinOp::Mul,
+            OperandSize::S32,
+            true,
+            |masm, dst, src, size| {
                 masm.mul(writable!(dst), dst, src, size)?;
                 Ok(TypedReg::i32(dst))
-            })
+            },
+        )
     }
 
     fn visit_i64_mul(&mut self) -> Self::Output {
-        self.context
-            .int_binop_mem(self.masm, IntBinOp::Mul, OperandSize::S64, true, |masm, dst, src, size| {
+        self.context.int_binop_mem(
+            self.masm,
+            IntBinOp::Mul,
+            OperandSize::S64,
+            true,
+            |masm, dst, src, size| {
                 masm.mul(writable!(dst), dst, src, size)?;
                 Ok(TypedReg::i64(dst))
-            })
+            },
+        )
     }
 
     fn visit_i32_div_s(&mut self) -> Self::Output {
@@ -1406,51 +1436,81 @@ where
     }
 
     fn visit_i32_and(&mut self) -> Self::Output {
-        self.context
-            .int_binop_mem(self.masm, IntBinOp::And, OperandSize::S32, true, |masm, dst, src, size| {
+        self.context.int_binop_mem(
+            self.masm,
+            IntBinOp::And,
+            OperandSize::S32,
+            true,
+            |masm, dst, src, size| {
                 masm.and(writable!(dst), dst, src, size)?;
                 Ok(TypedReg::i32(dst))
-            })
+            },
+        )
     }
 
     fn visit_i64_and(&mut self) -> Self::Output {
-        self.context
-            .int_binop_mem(self.masm, IntBinOp::And, OperandSize::S64, true, |masm, dst, src, size| {
+        self.context.int_binop_mem(
+            self.masm,
+            IntBinOp::And,
+            OperandSize::S64,
+            true,
+            |masm, dst, src, size| {
                 masm.and(writable!(dst), dst, src, size)?;
                 Ok(TypedReg::i64(dst))
-            })
+            },
+        )
     }
 
     fn visit_i32_or(&mut self) -> Self::Output {
-        self.context
-            .int_binop_mem(self.masm, IntBinOp::Or, OperandSize::S32, true, |masm, dst, src, size| {
+        self.context.int_binop_mem(
+            self.masm,
+            IntBinOp::Or,
+            OperandSize::S32,
+            true,
+            |masm, dst, src, size| {
                 masm.or(writable!(dst), dst, src, size)?;
                 Ok(TypedReg::i32(dst))
-            })
+            },
+        )
     }
 
     fn visit_i64_or(&mut self) -> Self::Output {
-        self.context
-            .int_binop_mem(self.masm, IntBinOp::Or, OperandSize::S64, true, |masm, dst, src, size| {
+        self.context.int_binop_mem(
+            self.masm,
+            IntBinOp::Or,
+            OperandSize::S64,
+            true,
+            |masm, dst, src, size| {
                 masm.or(writable!(dst), dst, src, size)?;
                 Ok(TypedReg::i64(dst))
-            })
+            },
+        )
     }
 
     fn visit_i32_xor(&mut self) -> Self::Output {
-        self.context
-            .int_binop_mem(self.masm, IntBinOp::Xor, OperandSize::S32, true, |masm, dst, src, size| {
+        self.context.int_binop_mem(
+            self.masm,
+            IntBinOp::Xor,
+            OperandSize::S32,
+            true,
+            |masm, dst, src, size| {
                 masm.xor(writable!(dst), dst, src, size)?;
                 Ok(TypedReg::i32(dst))
-            })
+            },
+        )
     }
 
     fn visit_i64_xor(&mut self) -> Self::Output {
-        self.context
-            .int_binop_mem(self.masm, IntBinOp::Xor, OperandSize::S64, true, |masm, dst, src, size| {
+        self.context.int_binop_mem(
+            self.masm,
+            IntBinOp::Xor,
+            OperandSize::S64,
+            true,
+            |masm, dst, src, size| {
                 masm.xor(writable!(dst), dst, src, size)?;
                 Ok(TypedReg::i64(dst))
-            })
+            },
+        )
     }
 
     fn visit_i32_shl(&mut self) -> Self::Output {
@@ -1720,12 +1780,21 @@ where
             _ => None,
         } {
             self.context.stack.pop();
+            self.context.local_cache.invalidate_local(index);
             let (ty, addr) = self.context.frame.get_local_address(index, self.masm)?;
             self.masm.store(imm, addr, ty.try_into()?)?;
             return Ok(());
         }
         let src = self.emit_set_local(index)?;
         self.context.free_reg(src);
+        if self.context.frame.pinned_reg(index).is_none()
+            && matches!(
+                src.ty,
+                WasmValType::I32 | WasmValType::I64 | WasmValType::F32 | WasmValType::F64
+            )
+        {
+            self.context.local_cache.set(src.reg, index, src.ty);
+        }
         Ok(())
     }
 
@@ -1919,6 +1988,7 @@ where
     }
 
     fn visit_else(&mut self) -> Self::Output {
+        self.context.local_cache.clear();
         if !self.context.reachable {
             self.handle_unreachable_else()
         } else {
@@ -2056,6 +2126,7 @@ where
     }
 
     fn visit_br(&mut self, depth: u32) -> Self::Output {
+        self.context.local_cache.clear();
         let index = control_index(depth, self.control_frames.len())?;
         let frame = &mut self.control_frames[index];
         self.context
@@ -2160,6 +2231,7 @@ where
     }
 
     fn visit_br_table(&mut self, targets: BrTable<'a>) -> Self::Output {
+        self.context.local_cache.clear();
         // +1 to account for the default target.
         let len = targets.len() + 1;
         // SmallVec<[_; 5]> to match the binary emission layer (e.g
@@ -2258,6 +2330,7 @@ where
     }
 
     fn visit_return(&mut self) -> Self::Output {
+        self.context.local_cache.clear();
         // Grab the outermost frame, which is the function's body
         // frame. We don't rely on [`codegen::control_index`] since
         // this frame is implicit and we know that it should exist at
@@ -4839,13 +4912,10 @@ where
             });
             return Ok(());
         }
-        self.context.float_cmp_op(
-            self.masm,
-            size,
-            |masm: &mut M, dst, src1, src2, size| {
+        self.context
+            .float_cmp_op(self.masm, size, |masm: &mut M, dst, src1, src2, size| {
                 masm.float_cmp_with_set(writable!(dst), src1, src2, kind, size)
-            },
-        )
+            })
     }
 
     fn cmp_i32s(&mut self, kind: IntCmpKind) -> Result<()> {
@@ -4859,8 +4929,7 @@ where
             });
             return Ok(());
         }
-        self.context
-            .int_cmp_mem(self.masm, kind, OperandSize::S32)
+        self.context.int_cmp_mem(self.masm, kind, OperandSize::S32)
     }
 
     fn cmp_i64s(&mut self, kind: IntCmpKind) -> Result<()> {
@@ -4874,8 +4943,7 @@ where
             });
             return Ok(());
         }
-        self.context
-            .int_cmp_mem(self.masm, kind, OperandSize::S64)
+        self.context.int_cmp_mem(self.masm, kind, OperandSize::S64)
     }
 }
 

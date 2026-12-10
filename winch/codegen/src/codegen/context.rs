@@ -21,6 +21,108 @@ use smallvec::SmallVec;
 use wasmparser::{Ieee32, Ieee64};
 use wasmtime_environ::{VMOffsets, WasmHeapType, WasmValType};
 
+/// Lightweight, write-through intra-basic-block cache tracking which *free*
+/// physical registers still hold an exact copy of a non-pinned Wasm local.
+///
+/// Invariant: every cached register is currently FREE in `RegAlloc` and its
+/// value equals the local's home stack slot. Any allocation from `RegAlloc`,
+/// write to that local, call, or control-flow merge invalidates the entry.
+#[derive(Clone, Debug)]
+pub(crate) struct LocalRegCache {
+    gpr: [Option<(u32, WasmValType)>; 16],
+    fpr: [Option<(u32, WasmValType)>; 16],
+    has_any: bool,
+}
+
+impl Default for LocalRegCache {
+    fn default() -> Self {
+        Self {
+            gpr: [None; 16],
+            fpr: [None; 16],
+            has_any: false,
+        }
+    }
+}
+
+impl LocalRegCache {
+    #[inline]
+    pub fn clear(&mut self) {
+        if self.has_any {
+            self.gpr = [None; 16];
+            self.fpr = [None; 16];
+            self.has_any = false;
+        }
+    }
+
+    #[inline]
+    pub fn set(&mut self, reg: Reg, local_index: u32, ty: WasmValType) {
+        let enc = reg.hw_enc();
+        if enc >= 16 {
+            return;
+        }
+        match reg.class() {
+            RegClass::Int => self.gpr[enc] = Some((local_index, ty)),
+            RegClass::Float => self.fpr[enc] = Some((local_index, ty)),
+            _ => return,
+        }
+        self.has_any = true;
+    }
+
+    #[inline]
+    pub fn invalidate_reg(&mut self, reg: Reg) {
+        if !self.has_any {
+            return;
+        }
+        let enc = reg.hw_enc();
+        if enc >= 16 {
+            return;
+        }
+        match reg.class() {
+            RegClass::Int => self.gpr[enc] = None,
+            RegClass::Float => self.fpr[enc] = None,
+            _ => {}
+        }
+    }
+
+    #[inline]
+    pub fn invalidate_local(&mut self, local_index: u32) {
+        if !self.has_any {
+            return;
+        }
+        for slot in &mut self.gpr {
+            if matches!(*slot, Some((idx, _)) if idx == local_index) {
+                *slot = None;
+            }
+        }
+        for slot in &mut self.fpr {
+            if matches!(*slot, Some((idx, _)) if idx == local_index) {
+                *slot = None;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn find(&self, local_index: u32, ty: WasmValType, regalloc: &RegAlloc) -> Option<Reg> {
+        if !self.has_any {
+            return None;
+        }
+        let (class, slots) = match ty {
+            WasmValType::I32 | WasmValType::I64 => (RegClass::Int, &self.gpr),
+            WasmValType::F32 | WasmValType::F64 => (RegClass::Float, &self.fpr),
+            _ => return None,
+        };
+        for (enc, slot) in slots.iter().enumerate() {
+            if matches!(*slot, Some((idx, slot_ty)) if idx == local_index && slot_ty == ty) {
+                let reg = Reg::from(class, enc);
+                if regalloc.reg_available(reg) {
+                    return Some(reg);
+                }
+            }
+        }
+        None
+    }
+}
+
 /// Right-hand operand for a deferred comparison (`PendingCmp`).
 #[derive(Copy, Clone, Debug)]
 pub(crate) enum PendingCmpRhs {
@@ -80,6 +182,8 @@ pub(crate) struct CodeGenContext<'a, P: CodeGenPhase> {
     pub next_op_is_branch: bool,
     /// Deferred comparison waiting to be consumed by `if` or `br_if`.
     pub pending_cmp: Option<PendingCmp>,
+    /// Intra-basic-block write-through cache mapping free registers to Wasm locals.
+    pub local_cache: LocalRegCache,
 }
 
 impl<'a> CodeGenContext<'a, Emission> {
@@ -161,6 +265,7 @@ impl<'a> CodeGenContext<'a, Prologue> {
             exception_handlers: Default::default(),
             next_op_is_branch: false,
             pending_cmp: None,
+            local_cache: LocalRegCache::default(),
         }
     }
 
@@ -175,6 +280,7 @@ impl<'a> CodeGenContext<'a, Prologue> {
             exception_handlers: self.exception_handlers,
             next_op_is_branch: false,
             pending_cmp: None,
+            local_cache: LocalRegCache::default(),
         }
     }
 }
@@ -183,9 +289,11 @@ impl<'a> CodeGenContext<'a, Emission> {
     /// Request a specific register to the register allocator,
     /// spilling if not available.
     pub fn reg<M: MacroAssembler>(&mut self, named: Reg, masm: &mut M) -> Result<Reg> {
-        self.regalloc.reg(named, |regalloc| {
+        let r = self.regalloc.reg(named, |regalloc| {
             Self::spill_impl(&mut self.stack, regalloc, &self.frame, masm)
-        })
+        })?;
+        self.local_cache.invalidate_reg(r);
+        Ok(r)
     }
 
     /// Allocate a register for the given WebAssembly type.
@@ -218,9 +326,11 @@ impl<'a> CodeGenContext<'a, Emission> {
         class: RegClass,
         masm: &mut M,
     ) -> Result<Reg> {
-        self.regalloc.reg_for_class(class, &mut |regalloc| {
+        let r = self.regalloc.reg_for_class(class, &mut |regalloc| {
             Self::spill_impl(&mut self.stack, regalloc, &self.frame, masm)
-        })
+        })?;
+        self.local_cache.invalidate_reg(r);
+        Ok(r)
     }
 
     /// Convenience wrapper around `CodeGenContext::reg_for_class`, to
@@ -290,6 +400,30 @@ impl<'a> CodeGenContext<'a, Emission> {
         }
 
         let val = self.stack.pop().expect("a value at stack top");
+        // Fast path: if `val` is a non-pinned local whose value is already
+        // cached in a free physical register, claim that register directly
+        // without reloading from memory!
+        if let Val::Local(local) = val {
+            if self.frame.pinned_reg(local.index).is_none() {
+                if let Some(cached) = self.local_cache.find(local.index, local.ty, &self.regalloc) {
+                    match named {
+                        None => {
+                            let r = self.reg(cached, masm)?;
+                            return Ok(TypedReg::new(local.ty, r));
+                        }
+                        Some(dst) if dst == cached => {
+                            let r = self.reg(dst, masm)?;
+                            return Ok(TypedReg::new(local.ty, r));
+                        }
+                        Some(dst) => {
+                            let r = self.reg(dst, masm)?;
+                            masm.mov(writable!(r), RegImm::reg(cached), local.ty.try_into()?)?;
+                            return Ok(TypedReg::new(local.ty, r));
+                        }
+                    }
+                }
+            }
+        }
         let reg = if let Some(r) = named {
             self.reg(r, masm)?
         } else {
@@ -378,6 +512,14 @@ impl<'a> CodeGenContext<'a, Emission> {
             Val::Local(local) => {
                 if let Some(pinned) = self.frame.pinned_reg(local.index) {
                     masm.mov(writable!(dst), RegImm::reg(pinned), size)
+                } else if let Some(cached) =
+                    self.local_cache.find(local.index, local.ty, &self.regalloc)
+                {
+                    if cached == dst {
+                        Ok(())
+                    } else {
+                        masm.mov(writable!(dst), RegImm::reg(cached), size)
+                    }
                 } else {
                     let slot = self.frame.get_wasm_local(local.index);
                     let addr = masm.local_address(&slot)?;
@@ -476,6 +618,11 @@ impl<'a> CodeGenContext<'a, Emission> {
             if masm.supports_mem_operands() {
                 self.stack.pop();
                 let lhs = self.pop_to_reg(masm, None)?;
+                if let Some(cached) = self.local_cache.find(local.index, local.ty, &self.regalloc) {
+                    let dst = emit(masm, lhs.reg, cached, size)?;
+                    self.stack.push(dst.into());
+                    return Ok(());
+                }
                 let slot = self.frame.get_wasm_local(local.index);
                 let addr = masm.local_address(slot)?;
                 if masm.float_binop_mem(op, writable!(lhs.reg), addr, size)? {
@@ -503,6 +650,13 @@ impl<'a> CodeGenContext<'a, Emission> {
                 }
                 if masm.supports_mem_operands() {
                     self.stack.pop();
+                    if let Some(cached) =
+                        self.local_cache.find(local.index, local.ty, &self.regalloc)
+                    {
+                        let dst = emit(masm, rhs.reg, cached, size)?;
+                        self.stack.push(dst.into());
+                        return Ok(());
+                    }
                     let slot = self.frame.get_wasm_local(local.index);
                     let addr = masm.local_address(slot)?;
                     if masm.float_binop_mem(op, writable!(rhs.reg), addr, size)? {
@@ -565,6 +719,11 @@ impl<'a> CodeGenContext<'a, Emission> {
             if masm.supports_mem_operands() {
                 self.stack.pop();
                 let lhs = self.pop_to_reg(masm, None)?;
+                if let Some(cached) = self.local_cache.find(local.index, local.ty, &self.regalloc) {
+                    let dst = emit(masm, lhs.reg, cached.into(), size)?;
+                    self.stack.push(dst.into());
+                    return Ok(());
+                }
                 let slot = self.frame.get_wasm_local(local.index);
                 let addr = masm.local_address(slot)?;
                 if masm.int_binop_mem(op, writable!(lhs.reg), addr, size)? {
@@ -603,6 +762,13 @@ impl<'a> CodeGenContext<'a, Emission> {
                 }
                 if masm.supports_mem_operands() {
                     self.stack.pop();
+                    if let Some(cached) =
+                        self.local_cache.find(local.index, local.ty, &self.regalloc)
+                    {
+                        let dst = emit(masm, rhs.reg, cached.into(), size)?;
+                        self.stack.push(dst.into());
+                        return Ok(());
+                    }
                     let slot = self.frame.get_wasm_local(local.index);
                     let addr = masm.local_address(slot)?;
                     if masm.int_binop_mem(op, writable!(rhs.reg), addr, size)? {
@@ -658,6 +824,11 @@ impl<'a> CodeGenContext<'a, Emission> {
             if masm.supports_mem_operands() {
                 self.stack.pop();
                 let lhs = self.pop_to_reg(masm, None)?;
+                if let Some(cached) = self.local_cache.find(local.index, local.ty, &self.regalloc) {
+                    masm.cmp_with_set(writable!(lhs.reg), cached.into(), kind, size)?;
+                    self.stack.push(TypedReg::i32(lhs.reg).into());
+                    return Ok(());
+                }
                 let slot = self.frame.get_wasm_local(local.index);
                 let addr = masm.local_address(slot)?;
                 if masm.cmp_mem_with_set(writable!(lhs.reg), addr, kind, size)? {
@@ -699,6 +870,16 @@ impl<'a> CodeGenContext<'a, Emission> {
             }
             if masm.supports_mem_operands() {
                 self.stack.pop();
+                if let Some(cached) = self.local_cache.find(local.index, local.ty, &self.regalloc) {
+                    masm.cmp_with_set(
+                        writable!(rhs.reg),
+                        cached.into(),
+                        kind.swap_operands(),
+                        size,
+                    )?;
+                    self.stack.push(TypedReg::i32(rhs.reg).into());
+                    return Ok(());
+                }
                 let slot = self.frame.get_wasm_local(local.index);
                 let addr = masm.local_address(slot)?;
                 if masm.cmp_mem_with_set(writable!(rhs.reg), addr, kind.swap_operands(), size)? {
@@ -870,7 +1051,8 @@ impl<'a> CodeGenContext<'a, Emission> {
             }
             Some(Val::I64(v)) if dst_ty == WasmValType::F64 => {
                 self.stack.pop();
-                self.stack.push(Val::f64(Ieee64::from(f64::from_bits(v as u64))));
+                self.stack
+                    .push(Val::f64(Ieee64::from(f64::from_bits(v as u64))));
                 return Ok(());
             }
             Some(Val::F32(v)) if dst_ty == WasmValType::I32 => {
@@ -880,10 +1062,18 @@ impl<'a> CodeGenContext<'a, Emission> {
             }
             Some(Val::I32(v)) if dst_ty == WasmValType::F32 => {
                 self.stack.pop();
-                self.stack.push(Val::f32(Ieee32::from(f32::from_bits(v as u32))));
+                self.stack
+                    .push(Val::f32(Ieee32::from(f32::from_bits(v as u32))));
                 return Ok(());
             }
             Some(Val::Local(local)) if self.frame.pinned_reg(local.index).is_none() => {
+                if let Some(cached) = self.local_cache.find(local.index, local.ty, &self.regalloc) {
+                    self.stack.pop();
+                    let dst = self.reg_for_type(dst_ty, masm)?;
+                    emit(masm, dst, cached, dst_size)?;
+                    self.stack.push(TypedReg::new(dst_ty, dst).into());
+                    return Ok(());
+                }
                 self.stack.pop();
                 let dst = self.reg_for_type(dst_ty, masm)?;
                 let slot = self.frame.get_wasm_local(local.index);
@@ -1504,6 +1694,9 @@ impl<'a> CodeGenContext<'a, Emission> {
                     return masm.branch(kind, lhs, pinned.into(), taken, size);
                 }
                 let slot = self.frame.get_wasm_local(index);
+                if let Some(cached) = self.local_cache.find(index, slot.ty, &self.regalloc) {
+                    return masm.branch(kind, lhs, cached.into(), taken, size);
+                }
                 let addr = masm.local_address(slot)?;
                 if !masm.branch_mem(kind, lhs, addr, taken, size)? {
                     let tmp = self.any_gpr(masm)?;

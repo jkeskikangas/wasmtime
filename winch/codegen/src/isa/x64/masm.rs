@@ -12,8 +12,8 @@ use crate::masm::{
     OperandSize, RegImm, RemKind, ReplaceLaneKind, RmwOp, RoundingMode, Scratch, ScratchType,
     ShiftKind, SplatKind, StoreKind, TRUSTED_FLAGS, TrapCode, TruncKind, UNTRUSTED_FLAGS,
     V128AbsKind, V128AddKind, V128ConvertKind, V128ExtAddKind, V128ExtMulKind, V128ExtendKind,
-    V128MaxKind, V128MinKind, V128MulKind, V128NarrowKind, V128NegKind, V128SubKind,
-    V128TruncKind, VectorCompareKind, VectorEqualityKind, Zero,
+    V128MaxKind, V128MinKind, V128MulKind, V128NarrowKind, V128NegKind, V128SubKind, V128TruncKind,
+    VectorCompareKind, VectorEqualityKind, Zero,
 };
 use crate::{
     Result,
@@ -1536,8 +1536,7 @@ impl Masm for MacroAssembler {
                     TRUSTED_FLAGS,
                 );
                 masm.asm.add_ir(32, ptr.writable(), OperandSize::S64);
-                masm.asm
-                    .sub_ir(1, writable!(regs::rax()), OperandSize::S32);
+                masm.asm.sub_ir(1, writable!(regs::rax()), OperandSize::S32);
                 masm.asm.jmp_if(IntCmpKind::Ne, loop_label);
                 wasmtime_environ::error::Ok(())
             })

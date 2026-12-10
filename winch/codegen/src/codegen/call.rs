@@ -132,6 +132,7 @@ impl FnCall {
         context: &mut CodeGenContext<Emission>,
         callee: Callee,
     ) -> Result<()> {
+        context.local_cache.clear();
         let (kind, callee_context) = Self::lower(env, context.vmoffsets, &callee, context, masm)?;
 
         let sig = env.callee_sig::<M::ABI>(&callee)?;
@@ -205,6 +206,7 @@ impl FnCall {
         caller_stack_args_size: u32,
         callee: Callee,
     ) -> Result<()> {
+        context.local_cache.clear();
         let (kind, callee_context) = Self::lower(env, context.vmoffsets, &callee, context, masm)?;
         let sig = env.callee_sig::<M::ABI>(&callee)?;
         let ret_area = if sig.has_stack_results() {

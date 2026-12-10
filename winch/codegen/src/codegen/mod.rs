@@ -470,10 +470,7 @@ where
             let mut peek = ops.get_binary_reader();
             self.context.next_op_is_branch = self.context.reachable
                 && peek.bytes_remaining() >= 2
-                && matches!(
-                    peek.read_u8(),
-                    Ok(0x45..=0x5a | 0x5d..=0x60 | 0x63..=0x66)
-                )
+                && matches!(peek.read_u8(), Ok(0x45..=0x5a | 0x5d..=0x60 | 0x63..=0x66))
                 && matches!(peek.read_u8(), Ok(0x04 | 0x0d));
             ops.visit_operator(&mut ValidateThenVisit(
                 validator.simd_visitor(offset),
@@ -804,6 +801,7 @@ where
             self.context.spill(self.masm)?;
         }
         let src = self.context.pop_to_reg(self.masm, None)?;
+        self.context.local_cache.invalidate_local(index);
         if let Some(pinned) = self.context.frame.pinned_reg(index) {
             let ty = self.context.frame.get_wasm_local(index).ty;
             self.masm
@@ -1656,15 +1654,18 @@ where
                                         _ => bail!(CodeGenError::unsupported_wasm_type()),
                                     };
                                     if let Some(base_reg) = cached_base {
-                                        let src = self.masm.address_at_reg(base_reg, disp as u32)?;
+                                        let src =
+                                            self.masm.address_at_reg(base_reg, disp as u32)?;
                                         self.masm.wasm_load(src, writable!(dst), kind)?;
                                     } else {
-                                        self.masm.with_scratch::<IntScratch, _>(|masm, scratch| {
-                                            load_heap_base_into(masm, &heap, scratch.inner())?;
-                                            let src =
-                                                masm.address_at_reg(scratch.inner(), disp as u32)?;
-                                            masm.wasm_load(src, writable!(dst), kind)
-                                        })?;
+                                        self.masm.with_scratch::<IntScratch, _>(
+                                            |masm, scratch| {
+                                                load_heap_base_into(masm, &heap, scratch.inner())?;
+                                                let src = masm
+                                                    .address_at_reg(scratch.inner(), disp as u32)?;
+                                                masm.wasm_load(src, writable!(dst), kind)
+                                            },
+                                        )?;
                                     }
                                     self.context
                                         .stack
@@ -1676,8 +1677,7 @@ where
                     }
                 } else if let Ok(offset_u32) = u32::try_from(arg.offset) {
                     if let Ok(disp) = i32::try_from(offset_u32) {
-                        let offset_with_access =
-                            (access_size.bytes() as u64) + (offset_u32 as u64);
+                        let offset_with_access = (access_size.bytes() as u64) + (offset_u32 as u64);
                         if offset_with_access <= max_byte_size
                             && u64::from(u32::MAX) <= guard_limit.saturating_sub(offset_with_access)
                             && self
@@ -1804,12 +1804,14 @@ where
                     // Check if we can emit an immediate store directly (without
                     // materializing the stored value into a register).
                     let imm_src = match (self.context.stack.peek().copied(), size) {
-                        (Some(Val::I32(v)), OperandSize::S8 | OperandSize::S16 | OperandSize::S32) => {
-                            Some(RegImm::i32(v))
-                        }
-                        (Some(Val::I64(v)), OperandSize::S8 | OperandSize::S16 | OperandSize::S32) => {
-                            Some(RegImm::i64(v))
-                        }
+                        (
+                            Some(Val::I32(v)),
+                            OperandSize::S8 | OperandSize::S16 | OperandSize::S32,
+                        ) => Some(RegImm::i32(v)),
+                        (
+                            Some(Val::I64(v)),
+                            OperandSize::S8 | OperandSize::S16 | OperandSize::S32,
+                        ) => Some(RegImm::i64(v)),
                         (Some(Val::I64(v)), OperandSize::S64) if i32::try_from(v).is_ok() => {
                             Some(RegImm::i64(v))
                         }
@@ -1840,8 +1842,9 @@ where
                                         let mut emitted_imm = false;
                                         if let Some(imm) = imm_src {
                                             if let Some(base_reg) = cached_base {
-                                                let dst =
-                                                    self.masm.address_at_reg(base_reg, disp as u32)?;
+                                                let dst = self
+                                                    .masm
+                                                    .address_at_reg(base_reg, disp as u32)?;
                                                 emitted_imm =
                                                     self.masm.wasm_store_imm(imm, dst, size)?;
                                             } else {
@@ -1877,8 +1880,9 @@ where
                                                 }
                                             };
                                             if let Some(base_reg) = cached_base {
-                                                let dst =
-                                                    self.masm.address_at_reg(base_reg, disp as u32)?;
+                                                let dst = self
+                                                    .masm
+                                                    .address_at_reg(base_reg, disp as u32)?;
                                                 self.masm.wasm_store(src_reg.reg, dst, kind)?;
                                             } else {
                                                 self.masm.with_scratch::<IntScratch, _>(
