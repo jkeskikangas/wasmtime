@@ -5,10 +5,7 @@ use crate::{
     isa::TargetIsa,
 };
 use cranelift_codegen::ir::{UserExternalName, UserExternalNameRef};
-use std::collections::{
-    HashMap,
-    hash_map::Entry::{Occupied, Vacant},
-};
+use std::collections::HashMap;
 use std::mem;
 use wasmparser::BlockType;
 use wasmtime_environ::{
@@ -115,13 +112,13 @@ pub struct FuncEnv<'a, 'translation: 'a, 'data: 'translation, P: PtrSize> {
     /// The built-in functions available to the JIT code.
     pub builtins: &'translation mut BuiltinFunctions,
     /// Track resolved table information.
-    resolved_tables: HashMap<TableIndex, TableData>,
+    resolved_tables: smallvec::SmallVec<[(TableIndex, TableData); 2]>,
     /// Track resolved heap information.
-    resolved_heaps: HashMap<MemoryIndex, HeapData>,
+    resolved_heaps: smallvec::SmallVec<[(MemoryIndex, HeapData); 2]>,
     /// A map from [ModuleInternedTypeIndex] to [ABISig] for resolved call signatures.
     resolved_sigs: smallvec::SmallVec<[(wasmtime_environ::ModuleInternedTypeIndex, ABISig); 8]>,
     /// A map from [GlobalIndex] to [GlobalData].
-    resolved_globals: HashMap<GlobalIndex, GlobalData>,
+    resolved_globals: smallvec::SmallVec<[(GlobalIndex, GlobalData); 4]>,
     /// Pointer size represented as a WebAssembly type.
     ptr_type: WasmValType,
     /// Whether or not to enable Spectre mitigation on heap bounds checks.
@@ -154,10 +151,10 @@ impl<'a, 'translation, 'data, P: PtrSize> FuncEnv<'a, 'translation, 'data, P> {
             vmoffsets,
             translation,
             types,
-            resolved_tables: HashMap::new(),
-            resolved_heaps: HashMap::new(),
+            resolved_tables: smallvec::SmallVec::new(),
+            resolved_heaps: smallvec::SmallVec::new(),
             resolved_sigs: smallvec::SmallVec::new(),
-            resolved_globals: HashMap::new(),
+            resolved_globals: smallvec::SmallVec::new(),
             ptr_type,
             heap_access_spectre_mitigation: isa.flags().enable_heap_access_spectre_mitigation(),
             table_access_spectre_mitigation: isa.flags().enable_table_access_spectre_mitigation(),
@@ -236,113 +233,111 @@ impl<'a, 'translation, 'data, P: PtrSize> FuncEnv<'a, 'translation, 'data, P> {
             },
         };
 
-        *self.resolved_globals.entry(index).or_insert_with(val)
+        if let Some((_, data)) = self.resolved_globals.iter().find(|(k, _)| *k == index) {
+            return *data;
+        }
+        let data = val();
+        self.resolved_globals.push((index, data));
+        data
     }
 
     /// Returns the table information for the given table index.
     pub fn resolve_table_data(&mut self, index: TableIndex) -> TableData {
-        match self.resolved_tables.entry(index) {
-            Occupied(entry) => *entry.get(),
-            Vacant(entry) => {
-                let (from_offset, base_offset, current_elems_offset) =
-                    match self.translation.module.defined_table_index(index) {
-                        Some(defined) => (
-                            None,
-                            self.vmoffsets.tables().at(defined)
-                                + u32::from(self.vmoffsets.ptr.vm_table_definition().base()),
-                            self.vmoffsets.tables().at(defined)
-                                + u32::from(
-                                    self.vmoffsets.ptr.vm_table_definition().current_elements(),
-                                ),
-                        ),
-                        None => (
-                            Some(
-                                self.vmoffsets.imported_tables().at(index)
-                                    + u32::from(self.vmoffsets.ptr.vm_table_import().from()),
-                            ),
-                            self.vmoffsets.ptr.vm_table_definition().base().into(),
-                            self.vmoffsets
-                                .ptr
-                                .vm_table_definition()
-                                .current_elements()
-                                .into(),
-                        ),
-                    };
-
-                *entry.insert(TableData {
-                    import_from: from_offset,
-                    offset: base_offset,
-                    current_elems_offset,
-                    element_size: OperandSize::from_bytes(self.vmoffsets.ptr.size()),
-                    current_elements_size: OperandSize::from_bytes(
-                        self.vmoffsets.size_of_vmtable_definition_current_elements(),
-                    ),
-                    ty: self.translation.module.tables[index],
-                })
-            }
+        if let Some((_, data)) = self.resolved_tables.iter().find(|(k, _)| *k == index) {
+            return *data;
         }
+        let (from_offset, base_offset, current_elems_offset) =
+            match self.translation.module.defined_table_index(index) {
+                Some(defined) => (
+                    None,
+                    self.vmoffsets.tables().at(defined)
+                        + u32::from(self.vmoffsets.ptr.vm_table_definition().base()),
+                    self.vmoffsets.tables().at(defined)
+                        + u32::from(self.vmoffsets.ptr.vm_table_definition().current_elements()),
+                ),
+                None => (
+                    Some(
+                        self.vmoffsets.imported_tables().at(index)
+                            + u32::from(self.vmoffsets.ptr.vm_table_import().from()),
+                    ),
+                    self.vmoffsets.ptr.vm_table_definition().base().into(),
+                    self.vmoffsets
+                        .ptr
+                        .vm_table_definition()
+                        .current_elements()
+                        .into(),
+                ),
+            };
+
+        let data = TableData {
+            import_from: from_offset,
+            offset: base_offset,
+            current_elems_offset,
+            element_size: OperandSize::from_bytes(self.vmoffsets.ptr.size()),
+            current_elements_size: OperandSize::from_bytes(
+                self.vmoffsets.size_of_vmtable_definition_current_elements(),
+            ),
+            ty: self.translation.module.tables[index],
+        };
+        self.resolved_tables.push((index, data));
+        data
     }
 
     /// Resolve a `HeapData` from a [MemoryIndex].
     pub fn resolve_heap(&mut self, index: MemoryIndex) -> HeapData {
+        if let Some((_, data)) = self.resolved_heaps.iter().find(|(k, _)| *k == index) {
+            return *data;
+        }
         let mem = self.translation.module.memories[index];
         let is_shared = mem.shared;
-        match self.resolved_heaps.entry(index) {
-            Occupied(entry) => *entry.get(),
-            Vacant(entry) => {
-                let (import_from, base_offset, current_length_offset) = match self
-                    .translation
-                    .module
-                    .defined_memory_index(index)
-                {
-                    Some(defined) => {
-                        if is_shared {
-                            (
-                                Some(self.vmoffsets.memories().at(defined)),
-                                self.vmoffsets.ptr.vm_memory_definition().base().into(),
-                                self.vmoffsets
-                                    .ptr
-                                    .vm_memory_definition()
-                                    .current_length()
-                                    .into(),
-                            )
-                        } else {
-                            let owned = self.translation.module.owned_memory_index(defined);
-                            (
-                                None,
-                                self.vmoffsets.owned_memories().at(owned)
-                                    + u32::from(self.vmoffsets.ptr.vm_memory_definition().base()),
-                                self.vmoffsets.owned_memories().at(owned)
-                                    + u32::from(
-                                        self.vmoffsets.ptr.vm_memory_definition().current_length(),
-                                    ),
-                            )
-                        }
+        let (import_from, base_offset, current_length_offset) =
+            match self.translation.module.defined_memory_index(index) {
+                Some(defined) => {
+                    if is_shared {
+                        (
+                            Some(self.vmoffsets.memories().at(defined)),
+                            self.vmoffsets.ptr.vm_memory_definition().base().into(),
+                            self.vmoffsets
+                                .ptr
+                                .vm_memory_definition()
+                                .current_length()
+                                .into(),
+                        )
+                    } else {
+                        let owned = self.translation.module.owned_memory_index(defined);
+                        (
+                            None,
+                            self.vmoffsets.owned_memories().at(owned)
+                                + u32::from(self.vmoffsets.ptr.vm_memory_definition().base()),
+                            self.vmoffsets.owned_memories().at(owned)
+                                + u32::from(
+                                    self.vmoffsets.ptr.vm_memory_definition().current_length(),
+                                ),
+                        )
                     }
-                    None => (
-                        Some(
-                            self.vmoffsets.imported_memories().at(index)
-                                + u32::from(self.vmoffsets.ptr.vm_memory_import().from()),
-                        ),
-                        self.vmoffsets.ptr.vm_memory_definition().base().into(),
-                        self.vmoffsets
-                            .ptr
-                            .vm_memory_definition()
-                            .current_length()
-                            .into(),
+                }
+                None => (
+                    Some(
+                        self.vmoffsets.imported_memories().at(index)
+                            + u32::from(self.vmoffsets.ptr.vm_memory_import().from()),
                     ),
-                };
-
-                let memory = &self.translation.module.memories[index];
-
-                *entry.insert(HeapData {
-                    offset: base_offset,
-                    import_from,
-                    current_length_offset,
-                    memory: *memory,
-                })
-            }
-        }
+                    self.vmoffsets.ptr.vm_memory_definition().base().into(),
+                    self.vmoffsets
+                        .ptr
+                        .vm_memory_definition()
+                        .current_length()
+                        .into(),
+                ),
+            };
+        let memory = &self.translation.module.memories[index];
+        let data = HeapData {
+            offset: base_offset,
+            import_from,
+            current_length_offset,
+            memory: *memory,
+        };
+        self.resolved_heaps.push((index, data));
+        data
     }
 
     /// Get a [`Table`] from a [`TableIndex`].

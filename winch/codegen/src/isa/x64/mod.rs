@@ -15,9 +15,7 @@ use cranelift_codegen::{MachBufferFinalized, isa::x64::settings as x64_settings}
 use cranelift_codegen::{MachTextSectionBuilder, TextSectionBuilder};
 use smallvec::{SmallVec, smallvec};
 use target_lexicon::Triple;
-use wasmparser::{
-    BinaryReader, FuncValidator, FunctionBody, Operator, OperatorsReader, ValidatorResources,
-};
+use wasmparser::{BinaryReader, FuncValidator, FunctionBody, OperatorsReader, ValidatorResources};
 use wasmtime_cranelift::CompiledFunction;
 use wasmtime_environ::{
     MemoryIndex, MemoryKind, MemoryTunables, ModuleTranslation, ModuleTypesBuilder, Tunables,
@@ -233,8 +231,8 @@ fn select_pinned_regs(
     }
 
     let num_params = frame.num_wasm_params() as usize;
-    let mut scores: SmallVec<[u32; 32]> = smallvec![0u32; num_locals];
-    let mut get_counts: SmallVec<[u8; 64]> = smallvec![0u8; num_locals];
+    let scores: SmallVec<[u32; 32]> = smallvec![0u32; num_locals];
+    let get_counts: SmallVec<[u8; 64]> = smallvec![0u8; num_locals];
     // Definite-assignment tracking: `assigned_depth[i] <= ctrl_depth` means
     // local `i` has definitely been written on every path reaching the current
     // point. Parameters are assigned at entry (`0`); defined locals start
@@ -259,129 +257,257 @@ fn select_pinned_regs(
             needs_zero[idx] = true;
         }
     }
-    let mut assigned_undo: SmallVec<[u32; 64]> = SmallVec::new();
-    let mut undo_marks: SmallVec<[usize; 32]> = SmallVec::new();
-    let mut ctrl_depth: u16 = 0;
+    let assigned_undo: SmallVec<[u32; 64]> = SmallVec::new();
+    let undo_marks: SmallVec<[usize; 32]> = SmallVec::new();
+    let ctrl_depth: u16 = 0;
 
-    let mut loop_stack: SmallVec<[bool; 32]> = SmallVec::new();
-    let mut loop_depth: u32 = 0;
-    let mut call_weight: u32 = 0;
-    let mut mem0_weight: u32 = 0;
-    let mut has_call = false;
-    let mut has_call_indirect = false;
+    let loop_stack: SmallVec<[bool; 32]> = SmallVec::new();
+    let loop_depth: u32 = 0;
+    let call_weight: u32 = 0;
+    let mem0_weight: u32 = 0;
+    let has_call = false;
+    let has_call_indirect = false;
+
+    struct PreScan {
+        scores: SmallVec<[u32; 32]>,
+        get_counts: SmallVec<[u8; 64]>,
+        assigned_depth: SmallVec<[u16; 64]>,
+        needs_zero: SmallVec<[bool; 64]>,
+        assigned_undo: SmallVec<[u32; 64]>,
+        undo_marks: SmallVec<[usize; 32]>,
+        ctrl_depth: u16,
+        loop_stack: SmallVec<[bool; 32]>,
+        loop_depth: u32,
+        call_weight: u32,
+        mem0_weight: u32,
+        has_call: bool,
+        has_call_indirect: bool,
+        can_cache_mem0: bool,
+        aborted: bool,
+    }
+
+    impl PreScan {
+        #[inline(always)]
+        fn weight(&self) -> u32 {
+            1u32 << self.loop_depth.min(4)
+        }
+        #[inline(always)]
+        fn record_mem(&mut self, memarg: wasmparser::MemArg) {
+            if self.can_cache_mem0 && matches!(memarg.target, wasmparser::MemArgTarget::Memory(0)) {
+                self.mem0_weight = self.mem0_weight.saturating_add(self.weight());
+            }
+        }
+        #[inline(always)]
+        fn record_call(&mut self) {
+            self.has_call = true;
+            self.call_weight = self.call_weight.saturating_add(self.weight());
+        }
+        #[inline(always)]
+        fn record_local_set(&mut self, local_index: u32) {
+            let idx = local_index as usize;
+            if let Some(d) = self.assigned_depth.get_mut(idx) {
+                if *d == u16::MAX && self.ctrl_depth < u16::MAX {
+                    *d = self.ctrl_depth;
+                    self.assigned_undo.push(local_index);
+                }
+            }
+            let w = self.weight();
+            if let Some(s) = self.scores.get_mut(idx) {
+                *s = s.saturating_add(w);
+            }
+        }
+    }
+
+    macro_rules! prescan_visit_op {
+        (TryTable $visit:ident $($arg:ident : $argty:ty)*) => {
+            #[inline(always)]
+            fn $visit(&mut self $(, _: $argty)*) { self.aborted = true; }
+        };
+        (Loop $visit:ident $($arg:ident : $argty:ty)*) => {
+            #[inline(always)]
+            fn $visit(&mut self $(, _: $argty)*) {
+                self.loop_stack.push(true);
+                self.loop_depth += 1;
+                self.undo_marks.push(self.assigned_undo.len());
+                self.ctrl_depth = self.ctrl_depth.saturating_add(1);
+            }
+        };
+        (Block $visit:ident $($arg:ident : $argty:ty)*) => {
+            #[inline(always)]
+            fn $visit(&mut self $(, _: $argty)*) {
+                self.loop_stack.push(false);
+                self.undo_marks.push(self.assigned_undo.len());
+                self.ctrl_depth = self.ctrl_depth.saturating_add(1);
+            }
+        };
+        (If $visit:ident $($arg:ident : $argty:ty)*) => {
+            #[inline(always)]
+            fn $visit(&mut self $(, _: $argty)*) {
+                self.loop_stack.push(false);
+                self.undo_marks.push(self.assigned_undo.len());
+                self.ctrl_depth = self.ctrl_depth.saturating_add(1);
+            }
+        };
+        (Else $visit:ident $($arg:ident : $argty:ty)*) => {
+            #[inline(always)]
+            fn $visit(&mut self $(, _: $argty)*) {
+                let mark = self.undo_marks.last().copied().unwrap_or(0);
+                while self.assigned_undo.len() > mark {
+                    let idx = self.assigned_undo.pop().unwrap() as usize;
+                    self.assigned_depth[idx] = u16::MAX;
+                }
+            }
+        };
+        (End $visit:ident $($arg:ident : $argty:ty)*) => {
+            #[inline(always)]
+            fn $visit(&mut self $(, _: $argty)*) {
+                if self.loop_stack.pop() == Some(true) {
+                    self.loop_depth = self.loop_depth.saturating_sub(1);
+                }
+                if let Some(mark) = self.undo_marks.pop() {
+                    while self.assigned_undo.len() > mark {
+                        let idx = self.assigned_undo.pop().unwrap() as usize;
+                        self.assigned_depth[idx] = u16::MAX;
+                    }
+                }
+                self.ctrl_depth = self.ctrl_depth.saturating_sub(1);
+            }
+        };
+        (LocalGet $visit:ident $arg:ident : $argty:ty) => {
+            #[inline(always)]
+            fn $visit(&mut self, local_index: $argty) {
+                let idx = local_index as usize;
+                if let Some(&d) = self.assigned_depth.get(idx) {
+                    if d > self.ctrl_depth {
+                        self.needs_zero[idx] = true;
+                    }
+                }
+                if let Some(c) = self.get_counts.get_mut(idx) {
+                    *c = c.saturating_add(1).min(2);
+                }
+                let w = self.weight();
+                if let Some(s) = self.scores.get_mut(idx) {
+                    *s = s.saturating_add(w);
+                }
+            }
+        };
+        (LocalSet $visit:ident $arg:ident : $argty:ty) => {
+            #[inline(always)]
+            fn $visit(&mut self, local_index: $argty) { self.record_local_set(local_index); }
+        };
+        (LocalTee $visit:ident $arg:ident : $argty:ty) => {
+            #[inline(always)]
+            fn $visit(&mut self, local_index: $argty) { self.record_local_set(local_index); }
+        };
+        (I32Load $visit:ident $arg:ident : $argty:ty) => { #[inline(always)] fn $visit(&mut self, m: $argty) { self.record_mem(m); } };
+        (I64Load $visit:ident $arg:ident : $argty:ty) => { #[inline(always)] fn $visit(&mut self, m: $argty) { self.record_mem(m); } };
+        (F32Load $visit:ident $arg:ident : $argty:ty) => { #[inline(always)] fn $visit(&mut self, m: $argty) { self.record_mem(m); } };
+        (F64Load $visit:ident $arg:ident : $argty:ty) => { #[inline(always)] fn $visit(&mut self, m: $argty) { self.record_mem(m); } };
+        (I32Load8S $visit:ident $arg:ident : $argty:ty) => { #[inline(always)] fn $visit(&mut self, m: $argty) { self.record_mem(m); } };
+        (I32Load8U $visit:ident $arg:ident : $argty:ty) => { #[inline(always)] fn $visit(&mut self, m: $argty) { self.record_mem(m); } };
+        (I32Load16S $visit:ident $arg:ident : $argty:ty) => { #[inline(always)] fn $visit(&mut self, m: $argty) { self.record_mem(m); } };
+        (I32Load16U $visit:ident $arg:ident : $argty:ty) => { #[inline(always)] fn $visit(&mut self, m: $argty) { self.record_mem(m); } };
+        (I64Load8S $visit:ident $arg:ident : $argty:ty) => { #[inline(always)] fn $visit(&mut self, m: $argty) { self.record_mem(m); } };
+        (I64Load8U $visit:ident $arg:ident : $argty:ty) => { #[inline(always)] fn $visit(&mut self, m: $argty) { self.record_mem(m); } };
+        (I64Load16S $visit:ident $arg:ident : $argty:ty) => { #[inline(always)] fn $visit(&mut self, m: $argty) { self.record_mem(m); } };
+        (I64Load16U $visit:ident $arg:ident : $argty:ty) => { #[inline(always)] fn $visit(&mut self, m: $argty) { self.record_mem(m); } };
+        (I64Load32S $visit:ident $arg:ident : $argty:ty) => { #[inline(always)] fn $visit(&mut self, m: $argty) { self.record_mem(m); } };
+        (I64Load32U $visit:ident $arg:ident : $argty:ty) => { #[inline(always)] fn $visit(&mut self, m: $argty) { self.record_mem(m); } };
+        (I32Store $visit:ident $arg:ident : $argty:ty) => { #[inline(always)] fn $visit(&mut self, m: $argty) { self.record_mem(m); } };
+        (I64Store $visit:ident $arg:ident : $argty:ty) => { #[inline(always)] fn $visit(&mut self, m: $argty) { self.record_mem(m); } };
+        (F32Store $visit:ident $arg:ident : $argty:ty) => { #[inline(always)] fn $visit(&mut self, m: $argty) { self.record_mem(m); } };
+        (F64Store $visit:ident $arg:ident : $argty:ty) => { #[inline(always)] fn $visit(&mut self, m: $argty) { self.record_mem(m); } };
+        (I32Store8 $visit:ident $arg:ident : $argty:ty) => { #[inline(always)] fn $visit(&mut self, m: $argty) { self.record_mem(m); } };
+        (I32Store16 $visit:ident $arg:ident : $argty:ty) => { #[inline(always)] fn $visit(&mut self, m: $argty) { self.record_mem(m); } };
+        (I64Store8 $visit:ident $arg:ident : $argty:ty) => { #[inline(always)] fn $visit(&mut self, m: $argty) { self.record_mem(m); } };
+        (I64Store16 $visit:ident $arg:ident : $argty:ty) => { #[inline(always)] fn $visit(&mut self, m: $argty) { self.record_mem(m); } };
+        (I64Store32 $visit:ident $arg:ident : $argty:ty) => { #[inline(always)] fn $visit(&mut self, m: $argty) { self.record_mem(m); } };
+        (CallIndirect $visit:ident $($arg:ident : $argty:ty)*) => {
+            #[inline(always)]
+            fn $visit(&mut self $(, _: $argty)*) {
+                self.has_call_indirect = true;
+                self.call_weight = self.call_weight.saturating_add(self.weight());
+            }
+        };
+        (ReturnCallIndirect $visit:ident $($arg:ident : $argty:ty)*) => {
+            #[inline(always)]
+            fn $visit(&mut self $(, _: $argty)*) {
+                self.has_call_indirect = true;
+                self.call_weight = self.call_weight.saturating_add(self.weight());
+            }
+        };
+        (Call $visit:ident $($arg:ident : $argty:ty)*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
+        (ReturnCall $visit:ident $($arg:ident : $argty:ty)*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
+        (MemoryGrow $visit:ident $($arg:ident : $argty:ty)*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
+        (TableGrow $visit:ident $($arg:ident : $argty:ty)*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
+        (TableGet $visit:ident $($arg:ident : $argty:ty)*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
+        (MemoryCopy $visit:ident $($arg:ident : $argty:ty)*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
+        (MemoryFill $visit:ident $($arg:ident : $argty:ty)*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
+        (MemoryInit $visit:ident $($arg:ident : $argty:ty)*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
+        (TableCopy $visit:ident $($arg:ident : $argty:ty)*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
+        (TableFill $visit:ident $($arg:ident : $argty:ty)*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
+        (TableInit $visit:ident $($arg:ident : $argty:ty)*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
+        ($other:ident $visit:ident $($arg:ident : $argty:ty)*) => {
+            #[inline(always)]
+            fn $visit(&mut self $(, _: $argty)*) {}
+        };
+    }
+
+    macro_rules! impl_prescan_visit {
+        ($( @$proposal:ident $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident $ann:tt)*) => {
+            $(prescan_visit_op!($op $visit $($($arg: $argty)*)?);)*
+        };
+    }
+
+    impl<'a> wasmparser::VisitOperator<'a> for PreScan {
+        type Output = ();
+        fn simd_visitor(
+            &mut self,
+        ) -> Option<&mut dyn wasmparser::VisitSimdOperator<'a, Output = ()>> {
+            Some(self)
+        }
+        wasmparser::for_each_visit_operator!(impl_prescan_visit);
+    }
+
+    impl<'a> wasmparser::VisitSimdOperator<'a> for PreScan {
+        wasmparser::for_each_visit_simd_operator!(impl_prescan_visit);
+    }
+
+    let mut scan = PreScan {
+        scores,
+        get_counts,
+        assigned_depth,
+        needs_zero,
+        assigned_undo,
+        undo_marks,
+        ctrl_depth,
+        loop_stack,
+        loop_depth,
+        call_weight,
+        mem0_weight,
+        has_call,
+        has_call_indirect,
+        can_cache_mem0,
+        aborted: false,
+    };
 
     let mut ops = OperatorsReader::new(body);
     while !ops.eof() {
-        let Ok(op) = ops.read() else {
+        if ops.visit_operator(&mut scan).is_err() || scan.aborted {
             return (None, SmallVec::new(), SmallVec::new(), None);
-        };
-        let w = 1u32 << loop_depth.min(4);
-        match op {
-            Operator::TryTable { .. } => return (None, SmallVec::new(), SmallVec::new(), None),
-            Operator::Loop { .. } => {
-                loop_stack.push(true);
-                loop_depth += 1;
-                undo_marks.push(assigned_undo.len());
-                ctrl_depth = ctrl_depth.saturating_add(1);
-            }
-            Operator::Block { .. } | Operator::If { .. } => {
-                loop_stack.push(false);
-                undo_marks.push(assigned_undo.len());
-                ctrl_depth = ctrl_depth.saturating_add(1);
-            }
-            Operator::Else => {
-                let mark = undo_marks.last().copied().unwrap_or(0);
-                while assigned_undo.len() > mark {
-                    let idx = assigned_undo.pop().unwrap() as usize;
-                    assigned_depth[idx] = u16::MAX;
-                }
-            }
-            Operator::End => {
-                if loop_stack.pop() == Some(true) {
-                    loop_depth = loop_depth.saturating_sub(1);
-                }
-                if let Some(mark) = undo_marks.pop() {
-                    while assigned_undo.len() > mark {
-                        let idx = assigned_undo.pop().unwrap() as usize;
-                        assigned_depth[idx] = u16::MAX;
-                    }
-                }
-                ctrl_depth = ctrl_depth.saturating_sub(1);
-            }
-            Operator::LocalGet { local_index } => {
-                let idx = local_index as usize;
-                if let Some(&d) = assigned_depth.get(idx) {
-                    if d > ctrl_depth {
-                        needs_zero[idx] = true;
-                    }
-                }
-                if let Some(c) = get_counts.get_mut(idx) {
-                    *c = c.saturating_add(1).min(2);
-                }
-                if let Some(s) = scores.get_mut(idx) {
-                    *s = s.saturating_add(w);
-                }
-            }
-            Operator::LocalSet { local_index } | Operator::LocalTee { local_index } => {
-                let idx = local_index as usize;
-                if let Some(d) = assigned_depth.get_mut(idx) {
-                    if *d == u16::MAX && ctrl_depth < u16::MAX {
-                        *d = ctrl_depth;
-                        assigned_undo.push(local_index);
-                    }
-                }
-                if let Some(s) = scores.get_mut(idx) {
-                    *s = s.saturating_add(w);
-                }
-            }
-            Operator::I32Load { memarg }
-            | Operator::I64Load { memarg }
-            | Operator::F32Load { memarg }
-            | Operator::F64Load { memarg }
-            | Operator::I32Load8S { memarg }
-            | Operator::I32Load8U { memarg }
-            | Operator::I32Load16S { memarg }
-            | Operator::I32Load16U { memarg }
-            | Operator::I64Load8S { memarg }
-            | Operator::I64Load8U { memarg }
-            | Operator::I64Load16S { memarg }
-            | Operator::I64Load16U { memarg }
-            | Operator::I64Load32S { memarg }
-            | Operator::I64Load32U { memarg }
-            | Operator::I32Store { memarg }
-            | Operator::I64Store { memarg }
-            | Operator::F32Store { memarg }
-            | Operator::F64Store { memarg }
-            | Operator::I32Store8 { memarg }
-            | Operator::I32Store16 { memarg }
-            | Operator::I64Store8 { memarg }
-            | Operator::I64Store16 { memarg }
-            | Operator::I64Store32 { memarg } => {
-                if can_cache_mem0 && matches!(memarg.target, wasmparser::MemArgTarget::Memory(0)) {
-                    mem0_weight = mem0_weight.saturating_add(w);
-                }
-            }
-            Operator::CallIndirect { .. } | Operator::ReturnCallIndirect { .. } => {
-                has_call_indirect = true;
-                call_weight = call_weight.saturating_add(w);
-            }
-            Operator::Call { .. }
-            | Operator::ReturnCall { .. }
-            | Operator::MemoryGrow { .. }
-            | Operator::TableGrow { .. }
-            | Operator::TableGet { .. }
-            | Operator::MemoryCopy { .. }
-            | Operator::MemoryFill { .. }
-            | Operator::MemoryInit { .. }
-            | Operator::TableCopy { .. }
-            | Operator::TableFill { .. }
-            | Operator::TableInit { .. } => {
-                has_call = true;
-                call_weight = call_weight.saturating_add(w);
-            }
-            _ => {}
         }
     }
+
+    let PreScan {
+        scores,
+        get_counts,
+        needs_zero,
+        call_weight,
+        mem0_weight,
+        has_call,
+        has_call_indirect,
+        ..
+    } = scan;
 
     // Reserve enough allocatable GPRs for worst-case call lowering:
     // - `lower_funcref` needs up to 10 GPRs (6 arg regs + rax + 3 temps) -> max 2 pinned.

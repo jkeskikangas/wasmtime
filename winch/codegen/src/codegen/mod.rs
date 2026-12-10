@@ -216,10 +216,36 @@ where
             if zero_locals.is_empty() {
                 // Every defined local is definitely assigned before any read
                 // (or pinned in a register initialized below).
-            } else if zero_locals.len() <= 16 && (zero_locals.len() as u32) * 8 < range_bytes {
-                let to_zero: SmallVec<[u32; 16]> = zero_locals.iter().copied().collect();
-                for idx in to_zero {
-                    let slot = *self.context.frame.get_wasm_local_prologue(idx);
+            } else if zero_locals.len() <= 64 && (zero_locals.len() as u32) * 16 < range_bytes {
+                let to_zero: SmallVec<[u32; 32]> = zero_locals.iter().copied().collect();
+                if to_zero.len() >= 2 {
+                    let mut v128_slots: SmallVec<[u32; 4]> = SmallVec::new();
+                    self.masm.with_scratch::<IntScratch, _>(|masm, scratch| {
+                        masm.zero(scratch.writable())?;
+                        let zero_reg = RegImm::reg(scratch.inner());
+                        for &idx in &to_zero {
+                            let slot = *self.context.frame.get_wasm_local_prologue(idx);
+                            match slot.ty {
+                                WasmValType::I32 | WasmValType::F32 => {
+                                    let addr = masm.local_address(&slot)?;
+                                    masm.store(zero_reg, addr, OperandSize::S32)?;
+                                }
+                                WasmValType::I64 | WasmValType::F64 | WasmValType::Ref(_) => {
+                                    let addr = masm.local_address(&slot)?;
+                                    masm.store(zero_reg, addr, OperandSize::S64)?;
+                                }
+                                WasmValType::V128 => {
+                                    v128_slots.push(slot.offset);
+                                }
+                            }
+                        }
+                        wasmtime_environ::error::Ok(())
+                    })?;
+                    for off in v128_slots {
+                        self.masm.zero_mem_range(&(off - 16..off))?;
+                    }
+                } else {
+                    let slot = *self.context.frame.get_wasm_local_prologue(to_zero[0]);
                     match slot.ty {
                         WasmValType::I32 | WasmValType::F32 => {
                             let addr = self.masm.local_address(&slot)?;
