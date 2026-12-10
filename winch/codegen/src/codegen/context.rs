@@ -847,6 +847,64 @@ impl<'a> CodeGenContext<'a, Emission> {
         Ok(())
     }
 
+    /// Reinterprets the bit pattern of the stack top as `dst_ty` (`i32<->f32`
+    /// or `i64<->f64`). Folds constants directly on the value stack and loads
+    /// non-pinned `Val::Local` / `Val::Memory` operands straight into the
+    /// destination register class to avoid cross-domain `movq`/`movd` transfers.
+    pub fn reinterpret_op<F, M>(&mut self, masm: &mut M, dst_ty: WasmValType, emit: F) -> Result<()>
+    where
+        F: FnOnce(&mut M, Reg, Reg, OperandSize) -> Result<()>,
+        M: MacroAssembler,
+    {
+        let dst_size = match dst_ty {
+            WasmValType::I32 | WasmValType::F32 => OperandSize::S32,
+            WasmValType::I64 | WasmValType::F64 => OperandSize::S64,
+            _ => bail!(CodeGenError::unsupported_wasm_type()),
+        };
+
+        match self.stack.peek().copied() {
+            Some(Val::F64(v)) if dst_ty == WasmValType::I64 => {
+                self.stack.pop();
+                self.stack.push(Val::i64(v.bits() as i64));
+                return Ok(());
+            }
+            Some(Val::I64(v)) if dst_ty == WasmValType::F64 => {
+                self.stack.pop();
+                self.stack.push(Val::f64(Ieee64::from(f64::from_bits(v as u64))));
+                return Ok(());
+            }
+            Some(Val::F32(v)) if dst_ty == WasmValType::I32 => {
+                self.stack.pop();
+                self.stack.push(Val::i32(v.bits() as i32));
+                return Ok(());
+            }
+            Some(Val::I32(v)) if dst_ty == WasmValType::F32 => {
+                self.stack.pop();
+                self.stack.push(Val::f32(Ieee32::from(f32::from_bits(v as u32))));
+                return Ok(());
+            }
+            Some(Val::Local(local)) if self.frame.pinned_reg(local.index).is_none() => {
+                self.stack.pop();
+                let dst = self.reg_for_type(dst_ty, masm)?;
+                let slot = self.frame.get_wasm_local(local.index);
+                let addr = masm.local_address(slot)?;
+                masm.load(addr, writable!(dst), dst_size)?;
+                self.stack.push(TypedReg::new(dst_ty, dst).into());
+                return Ok(());
+            }
+            Some(Val::Memory(_)) => {
+                self.stack.pop();
+                let dst = self.reg_for_type(dst_ty, masm)?;
+                masm.pop(writable!(dst), dst_size)?;
+                self.stack.push(TypedReg::new(dst_ty, dst).into());
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        self.convert_op(masm, dst_ty, emit)
+    }
+
     /// Prepares arguments for emitting a convert operation with a temporary
     /// register.
     pub fn convert_op_with_tmp_reg<F, M>(

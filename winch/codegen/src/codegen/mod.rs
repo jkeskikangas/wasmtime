@@ -1685,9 +1685,12 @@ where
                                 .address_at_reg_indexed(vmctx!(M), vmctx!(M), 0)
                                 .is_some()
                         {
-                            let idx_is_local = matches!(self.context.stack.peek(), Some(Val::Local(_)));
+                            let idx_zext_known = matches!(
+                                self.context.stack.peek(),
+                                Some(Val::Local(_) | Val::Memory(_))
+                            );
                             let index = self.context.pop_to_reg(self.masm, None)?;
-                            if !idx_is_local {
+                            if !idx_zext_known {
                                 self.masm.mov(
                                     writable!(index.reg),
                                     index.reg.into(),
@@ -1920,12 +1923,18 @@ where
                                 } else {
                                     Some(self.context.pop_to_reg(self.masm, None)?)
                                 };
+                                let idx_zext_known = matches!(
+                                    self.context.stack.peek(),
+                                    Some(Val::Local(_) | Val::Memory(_))
+                                );
                                 let index = self.context.pop_to_reg(self.masm, None)?;
-                                self.masm.mov(
-                                    writable!(index.reg),
-                                    index.reg.into(),
-                                    OperandSize::S32,
-                                )?;
+                                if !idx_zext_known {
+                                    self.masm.mov(
+                                        writable!(index.reg),
+                                        index.reg.into(),
+                                        OperandSize::S32,
+                                    )?;
+                                }
                                 let mut emitted_imm = false;
                                 if let Some(imm) = imm_src {
                                     if let Some(base_reg) = cached_base {

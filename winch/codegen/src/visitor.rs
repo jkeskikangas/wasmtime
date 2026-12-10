@@ -1117,14 +1117,14 @@ where
 
     fn visit_f32_reinterpret_i32(&mut self) -> Self::Output {
         self.context
-            .convert_op(self.masm, WasmValType::F32, |masm, dst, src, size| {
+            .reinterpret_op(self.masm, WasmValType::F32, |masm, dst, src, size| {
                 masm.reinterpret_int_as_float(writable!(dst), src, size)
             })
     }
 
     fn visit_f64_reinterpret_i64(&mut self) -> Self::Output {
         self.context
-            .convert_op(self.masm, WasmValType::F64, |masm, dst, src, size| {
+            .reinterpret_op(self.masm, WasmValType::F64, |masm, dst, src, size| {
                 masm.reinterpret_int_as_float(writable!(dst), src, size)
             })
     }
@@ -1658,14 +1658,14 @@ where
 
     fn visit_i32_reinterpret_f32(&mut self) -> Self::Output {
         self.context
-            .convert_op(self.masm, WasmValType::I32, |masm, dst, src, size| {
+            .reinterpret_op(self.masm, WasmValType::I32, |masm, dst, src, size| {
                 masm.reinterpret_float_as_int(writable!(dst), src, size)
             })
     }
 
     fn visit_i64_reinterpret_f64(&mut self) -> Self::Output {
         self.context
-            .convert_op(self.masm, WasmValType::I64, |masm, dst, src, size| {
+            .reinterpret_op(self.masm, WasmValType::I64, |masm, dst, src, size| {
                 masm.reinterpret_float_as_int(writable!(dst), src, size)
             })
     }
