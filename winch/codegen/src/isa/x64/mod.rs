@@ -269,8 +269,6 @@ fn select_pinned_regs(
     let loop_depth: u32 = 0;
     let call_weight: u32 = 0;
     let mem0_weight: u32 = 0;
-    let has_call = false;
-    let has_call_indirect = false;
 
     struct PreScan<'t> {
         translation: &'t ModuleTranslation<'t>,
@@ -286,9 +284,7 @@ fn select_pinned_regs(
         loop_depth: u32,
         call_weight: u32,
         mem0_weight: u32,
-        has_call: bool,
-        has_call_indirect: bool,
-        max_indirect_gpr_args: usize,
+        max_call_gprs_needed: usize,
         can_cache_mem0: bool,
         aborted: bool,
     }
@@ -306,8 +302,60 @@ fn select_pinned_regs(
         }
         #[inline(always)]
         fn record_call(&mut self) {
-            self.has_call = true;
             self.call_weight = self.call_weight.saturating_add(self.weight());
+        }
+        #[inline(always)]
+        fn sig_gprs_for_func_ty(&self, ty: &wasmtime_environ::WasmFuncType) -> usize {
+            let gpr_args = ty
+                .params()
+                .iter()
+                .filter(|t| !matches!(t, WasmValType::F32 | WasmValType::F64 | WasmValType::V128))
+                .count();
+            let multi_res = usize::from(ty.results().len() > 1);
+            let ret_gpr = usize::from(
+                ty.results()
+                    .iter()
+                    .any(|t| !matches!(t, WasmValType::F32 | WasmValType::F64 | WasmValType::V128)),
+            );
+            // `ABISig::regs` is `params.regs ∪ results.regs`: up to 6 SysV GPR
+            // param regs (`rdi, rsi, rdx, rcx, r8, r9`) plus 1 GPR result (`rax`).
+            (2 + gpr_args + multi_res).min(6) + ret_gpr
+        }
+        #[inline(always)]
+        fn record_direct_call(&mut self, func_index: u32) {
+            self.record_call();
+            let fidx = wasmtime_environ::FuncIndex::from_u32(func_index);
+            if self.translation.module.is_imported_function(fidx) {
+                if let Some(sig) = self.translation.module.functions.get(fidx) {
+                    let ty = self.types[sig.signature.unwrap_module_type_index()].unwrap_func();
+                    // `lower_import` reserves `sig.regs` + `callee` + `callee_vmctx`.
+                    let needed = self.sig_gprs_for_func_ty(ty) + 2;
+                    if needed > self.max_call_gprs_needed {
+                        self.max_call_gprs_needed = needed;
+                    }
+                } else {
+                    self.max_call_gprs_needed = self.max_call_gprs_needed.max(9);
+                }
+            }
+        }
+        #[inline(always)]
+        fn record_indirect_call(&mut self, type_index: u32) {
+            self.record_call();
+            if let Some(sig) = self
+                .translation
+                .module
+                .types
+                .get(wasmtime_environ::TypeIndex::from_u32(type_index))
+            {
+                let ty = self.types[sig.unwrap_module_type_index()].unwrap_func();
+                // `lower_funcref` reserves `sig.regs` + `funcref_ptr` + `funcref` + `callee_vmctx`.
+                let needed = self.sig_gprs_for_func_ty(ty) + 3;
+                if needed > self.max_call_gprs_needed {
+                    self.max_call_gprs_needed = needed;
+                }
+            } else {
+                self.max_call_gprs_needed = self.max_call_gprs_needed.max(10);
+            }
         }
         #[inline(always)]
         fn record_local_set(&mut self, local_index: u32) {
@@ -432,51 +480,17 @@ fn select_pinned_regs(
         (CallIndirect $visit:ident $t_idx:ident : $t_ty:ty, $tbl_idx:ident : $tbl_ty:ty) => {
             #[inline(always)]
             fn $visit(&mut self, type_index: $t_ty, _: $tbl_ty) {
-                self.has_call_indirect = true;
-                self.call_weight = self.call_weight.saturating_add(self.weight());
-                if let Some(sig) = self
-                    .translation
-                    .module
-                    .types
-                    .get(wasmtime_environ::TypeIndex::from_u32(type_index))
-                {
-                    let ty = self.types[sig.unwrap_module_type_index()].unwrap_func();
-                    let gpr_args = ty
-                        .params()
-                        .iter()
-                        .filter(|t| !matches!(t, WasmValType::F32 | WasmValType::F64 | WasmValType::V128))
-                        .count();
-                    if gpr_args > self.max_indirect_gpr_args {
-                        self.max_indirect_gpr_args = gpr_args;
-                    }
-                }
+                self.record_indirect_call(type_index);
             }
         };
         (ReturnCallIndirect $visit:ident $t_idx:ident : $t_ty:ty, $tbl_idx:ident : $tbl_ty:ty) => {
             #[inline(always)]
             fn $visit(&mut self, type_index: $t_ty, _: $tbl_ty) {
-                self.has_call_indirect = true;
-                self.call_weight = self.call_weight.saturating_add(self.weight());
-                if let Some(sig) = self
-                    .translation
-                    .module
-                    .types
-                    .get(wasmtime_environ::TypeIndex::from_u32(type_index))
-                {
-                    let ty = self.types[sig.unwrap_module_type_index()].unwrap_func();
-                    let gpr_args = ty
-                        .params()
-                        .iter()
-                        .filter(|t| !matches!(t, WasmValType::F32 | WasmValType::F64 | WasmValType::V128))
-                        .count();
-                    if gpr_args > self.max_indirect_gpr_args {
-                        self.max_indirect_gpr_args = gpr_args;
-                    }
-                }
+                self.record_indirect_call(type_index);
             }
         };
-        (Call $visit:ident $($arg:ident : $argty:ty),*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
-        (ReturnCall $visit:ident $($arg:ident : $argty:ty),*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
+        (Call $visit:ident $f_idx:ident : $f_ty:ty) => { #[inline(always)] fn $visit(&mut self, func_index: $f_ty) { self.record_direct_call(func_index); } };
+        (ReturnCall $visit:ident $f_idx:ident : $f_ty:ty) => { #[inline(always)] fn $visit(&mut self, func_index: $f_ty) { self.record_direct_call(func_index); } };
         (MemoryGrow $visit:ident $($arg:ident : $argty:ty),*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
         (TableGrow $visit:ident $($arg:ident : $argty:ty),*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
         (TableGet $visit:ident $($arg:ident : $argty:ty),*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
@@ -526,9 +540,7 @@ fn select_pinned_regs(
         loop_depth,
         call_weight,
         mem0_weight,
-        has_call,
-        has_call_indirect,
-        max_indirect_gpr_args: 0,
+        max_call_gprs_needed: 8,
         can_cache_mem0,
         aborted: false,
     };
@@ -546,24 +558,17 @@ fn select_pinned_regs(
         needs_zero,
         call_weight,
         mem0_weight,
-        has_call,
-        has_call_indirect,
-        max_indirect_gpr_args,
+        max_call_gprs_needed,
         ..
     } = scan;
 
-    // Reserve enough allocatable GPRs for worst-case call lowering:
-    // - `lower_funcref` with >4 GPR args needs up to 10 GPRs -> max 2 pinned.
-    // - `lower_import` or `lower_funcref` (<=4 GPR args) needs up to 9 -> max 3 pinned.
-    // - Leaf functions need at most 8 GPRs -> max 4 pinned.
-    let mut max_pinned_gpr = if has_call_indirect && max_indirect_gpr_args > 4 {
-        2
-    } else if has_call || has_call_indirect {
-        3
-    } else {
-        4
-    }
-    .min(candidate_gprs.len());
+    // Reserve enough allocatable GPRs (out of 12 on x86-64) for worst-case
+    // call lowering:
+    // - `lower_funcref` with >=4 GPR args (or 3 + multi-result) needs 9-10 -> max 2-3 pinned.
+    // - `lower_import`, direct calls, and `lower_funcref` (<=2 GPR args) need <=8 -> max 4 pinned.
+    let mut max_pinned_gpr = 12usize
+        .saturating_sub(max_call_gprs_needed.max(8))
+        .min(candidate_gprs.len());
 
     // Prefer caching mem0 base pointer whenever memory accesses outweigh
     // call-site reloads (imported memories save 2 dependent loads per access).
