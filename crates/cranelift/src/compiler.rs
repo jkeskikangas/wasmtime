@@ -793,7 +793,7 @@ impl wasmtime_environ::Compiler for Compiler {
         &self,
         obj: &mut Object<'static>,
         funcs: &[(String, FuncKey, Box<dyn Any + Send + Sync>)],
-        resolve_reloc: &dyn Fn(usize, FuncKey) -> usize,
+        resolve_reloc: &(dyn Fn(usize, FuncKey) -> usize + Sync),
     ) -> Result<Vec<(Option<SymbolId>, FunctionLoc)>> {
         log::trace!(
             "appending functions to object file: {:#?}",
@@ -831,117 +831,155 @@ impl wasmtime_environ::Compiler for Compiler {
             total_code_bytes += func.buffer.data().len() + func.alignment as usize;
             total_relocs += func.buffer.relocs().len();
         }
-        let mut text_builder = self.isa.text_section_builder(funcs.len() + num_constants);
-        text_builder.reserve_code(total_code_bytes, total_relocs);
-        let mut builder = ModuleTextBuilder::new(obj, self, text_builder, funcs.len());
-        if self.linkopts.force_jump_veneers {
-            builder.force_veneers();
-        }
+        let use_fast_x64 = self.isa.triple().architecture == target_lexicon::Architecture::X86_64
+            && !self.linkopts.force_jump_veneers
+            && self.linkopts.padding_between_functions == 0
+            && num_constants == 0
+            && !self.tunables.debug_guest
+            && !self.tunables.debug_symbols
+            && !self.tunables.generate_address_map
+            && total_code_bytes < (1 << 30)
+            && funcs.len() >= 1024;
 
-        let mut frame_descriptors = HashMap::new();
-        if self.tunables.debug_guest {
-            for (_, key, func) in &funcs {
-                frame_descriptors.insert(
-                    *key,
-                    func.debug_slot_descriptor
-                        .as_ref()
-                        .map(|builder| builder.serialize())
-                        .unwrap_or_else(|| vec![]),
+        let ret = if use_fast_x64 {
+            let ret = crate::obj::append_x64_parallel(obj, self, &funcs, resolve_reloc);
+            let mut trap_buf = Vec::new();
+            for ((_, _, func), (_, loc)) in funcs.iter().zip(&ret) {
+                let range = u64::from(loc.start)..u64::from(loc.start) + u64::from(loc.length);
+                clif_to_env_stack_maps(
+                    &mut stack_maps,
+                    range.clone(),
+                    func.buffer.user_stack_maps(),
                 );
-            }
-        }
-
-        let mut breakpoint_table: Vec<(StaticModuleIndex, ModulePC, Range<u32>)> = Vec::new();
-        let mut nop_units = None;
-
-        let mut trap_buf = Vec::new();
-        let mut ret = Vec::with_capacity(funcs.len());
-        for (i, (sym, _key, func)) in funcs.iter().enumerate() {
-            let (sym_id, range) = builder.append_func(&sym, func, |idx| resolve_reloc(i, idx));
-            log::trace!("symbol id {sym_id:?} = {sym:?}");
-
-            if self.tunables.generate_address_map {
-                let addr = func.address_map();
-                addrs.push(range.clone(), &addr.instructions);
-            }
-
-            clif_to_env_stack_maps(
-                &mut stack_maps,
-                range.clone(),
-                func.buffer.user_stack_maps(),
-            );
-
-            trap_buf.clear();
-            trap_buf.extend(func.traps(&self.tunables));
-            traps.push(range.clone(), &trap_buf);
-            clif_to_env_exception_tables(
-                &mut exception_tables,
-                range.clone(),
-                func.buffer.call_sites(),
-            )?;
-            if self.tunables.debug_guest {
-                frame_tables.add_func_start(u32::try_from(range.start).unwrap());
-            }
-            if self.tunables.debug_guest
-                && let Some(frame_layout) = func.buffer.frame_layout()
-            {
-                clif_to_env_frame_tables(
-                    &mut frame_tables,
-                    range.clone(),
-                    func.buffer.debug_tags(),
-                    frame_layout,
-                    &frame_descriptors,
+                trap_buf.clear();
+                trap_buf.extend(func.traps(&self.tunables));
+                traps.push(range.clone(), &trap_buf);
+                clif_to_env_exception_tables(
+                    &mut exception_tables,
+                    range,
+                    func.buffer.call_sites(),
                 )?;
             }
-            if self.tunables.debug_guest {
-                clif_to_env_breakpoints(
-                    range.clone(),
-                    func.breakpoint_patches(),
-                    &mut breakpoint_table,
-                )?;
-                nop_units.get_or_insert_with(|| func.buffer.nop_units.clone());
+            ret
+        } else {
+            let mut text_builder = self.isa.text_section_builder(funcs.len() + num_constants);
+            text_builder.reserve_code(total_code_bytes, total_relocs);
+            let mut builder = ModuleTextBuilder::new(obj, self, text_builder, funcs.len());
+            if self.linkopts.force_jump_veneers {
+                builder.force_veneers();
             }
-            builder.append_padding(self.linkopts.padding_between_functions);
 
-            let info = FunctionLoc {
-                start: u32::try_from(range.start).unwrap(),
-                length: u32::try_from(range.end - range.start).unwrap(),
-            };
-            ret.push((sym_id, info));
-        }
-
-        // Sort breakpoints by module, then Wasm PC, now. Note that the
-        // same Wasm PC may appear in multiple functions (due to
-        // inlining), even in another module's functions, so it is only
-        // now that we can aggregate all appearances of a PC together
-        // for breakpoint metadata indexed by that module and PC.
-        breakpoint_table.sort_by_key(|(module, wasm_pc, _text_range)| (*module, *wasm_pc));
-
-        builder.finish(|text| {
-            if !breakpoint_table.is_empty() {
-                let nop_units = nop_units.as_ref().unwrap();
-                let fill_with_nops = |mut slice: &mut [u8]| {
-                    while !slice.is_empty() {
-                        let nop_unit = nop_units
-                            .iter()
-                            .rev()
-                            .find(|u| u.len() <= slice.len())
-                            .expect("no NOP is small enough for remaining slice");
-                        let (nop_sized_chunk, rest) = slice.split_at_mut(nop_unit.len());
-                        nop_sized_chunk.copy_from_slice(&nop_unit);
-                        slice = rest;
-                    }
-                };
-
-                for (module, wasm_pc, text_range) in &breakpoint_table {
-                    let start = usize::try_from(text_range.start).unwrap();
-                    let end = usize::try_from(text_range.end).unwrap();
-                    let text = &mut text[start..end];
-                    frame_tables.add_breakpoint_patch(*module, *wasm_pc, text_range.start, text);
-                    fill_with_nops(text);
+            let mut frame_descriptors = HashMap::new();
+            if self.tunables.debug_guest {
+                for (_, key, func) in &funcs {
+                    frame_descriptors.insert(
+                        *key,
+                        func.debug_slot_descriptor
+                            .as_ref()
+                            .map(|builder| builder.serialize())
+                            .unwrap_or_else(|| vec![]),
+                    );
                 }
             }
-        });
+
+            let mut breakpoint_table: Vec<(StaticModuleIndex, ModulePC, Range<u32>)> = Vec::new();
+            let mut nop_units = None;
+
+            let mut trap_buf = Vec::new();
+            let mut ret = Vec::with_capacity(funcs.len());
+            for (i, (sym, _key, func)) in funcs.iter().enumerate() {
+                let (sym_id, range) = builder.append_func(&sym, func, |idx| resolve_reloc(i, idx));
+                log::trace!("symbol id {sym_id:?} = {sym:?}");
+
+                if self.tunables.generate_address_map {
+                    let addr = func.address_map();
+                    addrs.push(range.clone(), &addr.instructions);
+                }
+
+                clif_to_env_stack_maps(
+                    &mut stack_maps,
+                    range.clone(),
+                    func.buffer.user_stack_maps(),
+                );
+
+                trap_buf.clear();
+                trap_buf.extend(func.traps(&self.tunables));
+                traps.push(range.clone(), &trap_buf);
+                clif_to_env_exception_tables(
+                    &mut exception_tables,
+                    range.clone(),
+                    func.buffer.call_sites(),
+                )?;
+                if self.tunables.debug_guest {
+                    frame_tables.add_func_start(u32::try_from(range.start).unwrap());
+                }
+                if self.tunables.debug_guest
+                    && let Some(frame_layout) = func.buffer.frame_layout()
+                {
+                    clif_to_env_frame_tables(
+                        &mut frame_tables,
+                        range.clone(),
+                        func.buffer.debug_tags(),
+                        frame_layout,
+                        &frame_descriptors,
+                    )?;
+                }
+                if self.tunables.debug_guest {
+                    clif_to_env_breakpoints(
+                        range.clone(),
+                        func.breakpoint_patches(),
+                        &mut breakpoint_table,
+                    )?;
+                    nop_units.get_or_insert_with(|| func.buffer.nop_units.clone());
+                }
+                builder.append_padding(self.linkopts.padding_between_functions);
+
+                let info = FunctionLoc {
+                    start: u32::try_from(range.start).unwrap(),
+                    length: u32::try_from(range.end - range.start).unwrap(),
+                };
+                ret.push((sym_id, info));
+            }
+
+            // Sort breakpoints by module, then Wasm PC, now. Note that the
+            // same Wasm PC may appear in multiple functions (due to
+            // inlining), even in another module's functions, so it is only
+            // now that we can aggregate all appearances of a PC together
+            // for breakpoint metadata indexed by that module and PC.
+            breakpoint_table.sort_by_key(|(module, wasm_pc, _text_range)| (*module, *wasm_pc));
+
+            builder.finish(|text| {
+                if !breakpoint_table.is_empty() {
+                    let nop_units = nop_units.as_ref().unwrap();
+                    let fill_with_nops = |mut slice: &mut [u8]| {
+                        while !slice.is_empty() {
+                            let nop_unit = nop_units
+                                .iter()
+                                .rev()
+                                .find(|u| u.len() <= slice.len())
+                                .expect("no NOP is small enough for remaining slice");
+                            let (nop_sized_chunk, rest) = slice.split_at_mut(nop_unit.len());
+                            nop_sized_chunk.copy_from_slice(&nop_unit);
+                            slice = rest;
+                        }
+                    };
+
+                    for (module, wasm_pc, text_range) in &breakpoint_table {
+                        let start = usize::try_from(text_range.start).unwrap();
+                        let end = usize::try_from(text_range.end).unwrap();
+                        let text = &mut text[start..end];
+                        frame_tables.add_breakpoint_patch(
+                            *module,
+                            *wasm_pc,
+                            text_range.start,
+                            text,
+                        );
+                        fill_with_nops(text);
+                    }
+                }
+            });
+            ret
+        };
 
         if self.tunables.generate_address_map {
             addrs.append_to(obj);

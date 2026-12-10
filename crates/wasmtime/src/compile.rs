@@ -1196,10 +1196,36 @@ impl FunctionIndices {
         // `compiled_funcs[i]`.
         let compiler = engine.try_compiler()?;
         let tunables = engine.tunables();
+        // Fast O(1) lookup table for module-0 defined function relocations
+        // (avoids SipHash map lookups for 99%+ of intra-module calls).
+        let max_m0_def = compiled_funcs
+            .iter()
+            .filter_map(|(_, key, _)| match *key {
+                FuncKey::DefinedWasmFunction(m, d) if m.as_u32() == 0 => Some(d.as_u32() as usize),
+                _ => None,
+            })
+            .max()
+            .map_or(0, |m| m + 1);
+        let mut m0_def_indices = vec![usize::MAX; max_m0_def];
+        for (i, (_, key, _)) in compiled_funcs.iter().enumerate() {
+            if let FuncKey::DefinedWasmFunction(m, d) = *key {
+                if m.as_u32() == 0 {
+                    m0_def_indices[d.as_u32() as usize] = i;
+                }
+            }
+        }
         let symbol_ids_and_locs = compiler.append_code(
             &mut obj,
             &compiled_funcs,
             &|_caller_index: usize, callee: FuncKey| {
+                if let FuncKey::DefinedWasmFunction(m, d) = callee {
+                    if m.as_u32() == 0 {
+                        let idx = m0_def_indices[d.as_u32() as usize];
+                        if idx != usize::MAX {
+                            return idx;
+                        }
+                    }
+                }
                 self.indices.get(&callee).copied().unwrap_or_else(|| {
                     panic!("cannot resolve relocation! no index for callee {callee:?}")
                 })
@@ -1231,6 +1257,13 @@ impl FunctionIndices {
                 .unwrap_or_else(FilePos::none);
             table_builder.push_func(*key, *func_loc, src_loc);
         }
+
+        // Drop the per-function compiled buffers in parallel across worker
+        // threads instead of serially on the main thread.
+        let _ = engine.run_maybe_parallel(compiled_funcs, |f| {
+            drop(f);
+            Ok::<(), ()>(())
+        });
 
         let mut obj = wasmtime_environ::ObjectBuilder::new(obj, tunables);
         let modules = translations

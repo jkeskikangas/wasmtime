@@ -168,7 +168,7 @@ impl wasmtime_environ::Compiler for Compiler {
         &self,
         obj: &mut Object<'static>,
         funcs: &[(String, FuncKey, Box<dyn Any + Send + Sync>)],
-        resolve_reloc: &dyn Fn(usize, wasmtime_environ::FuncKey) -> usize,
+        resolve_reloc: &(dyn Fn(usize, wasmtime_environ::FuncKey) -> usize + Sync),
     ) -> Result<Vec<(Option<SymbolId>, FunctionLoc)>> {
         self.trampolines.append_code(obj, funcs, resolve_reloc)
     }
@@ -278,7 +278,7 @@ impl wasmtime_environ::Compiler for NoInlineCompiler {
         &self,
         obj: &mut Object<'static>,
         funcs: &[(String, FuncKey, Box<dyn Any + Send + Sync>)],
-        resolve_reloc: &dyn Fn(usize, FuncKey) -> usize,
+        resolve_reloc: &(dyn Fn(usize, FuncKey) -> usize + Sync),
     ) -> Result<Vec<(Option<SymbolId>, FunctionLoc)>> {
         self.0.append_code(obj, funcs, resolve_reloc)
     }

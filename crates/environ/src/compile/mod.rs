@@ -329,7 +329,7 @@ pub trait Compiler: Send + Sync {
         &self,
         obj: &mut Object<'static>,
         funcs: &[(String, FuncKey, Box<dyn Any + Send + Sync>)],
-        resolve_reloc: &dyn Fn(usize, FuncKey) -> usize,
+        resolve_reloc: &(dyn Fn(usize, FuncKey) -> usize + Sync),
     ) -> Result<Vec<(Option<SymbolId>, FunctionLoc)>>;
 
     /// Creates a new `Object` file which is used to build the results of a

@@ -330,6 +330,119 @@ impl<'a> ModuleTextBuilder<'a> {
     }
 }
 
+/// Fast parallel `.text` builder for x86-64 modules without veneers, separate
+/// constants, or per-function ELF debug symbols. Computes exact function
+/// offsets in a single prefix-sum pass, then copies machine code and patches
+/// PC-relative 32-bit call/jump relocations in parallel across worker threads.
+pub fn append_x64_parallel<'a>(
+    obj: &mut Object<'static>,
+    compiler: &Compiler,
+    funcs: &[(&'a String, wasmtime_environ::FuncKey, &'a CompiledFunction)],
+    resolve_reloc: &(dyn Fn(usize, wasmtime_environ::FuncKey) -> usize + Sync),
+) -> Vec<(Option<SymbolId>, wasmtime_environ::FunctionLoc)> {
+    let text_section = obj.add_section(
+        obj.segment_name(StandardSegment::Text).to_vec(),
+        TEXT_SECTION_NAME.to_vec(),
+        SectionKind::Text,
+    );
+
+    let mut offsets = Vec::with_capacity(funcs.len());
+    let mut ret = Vec::with_capacity(funcs.len());
+    let mut cur: u64 = 0;
+    for (_, _, func) in funcs {
+        let align = u64::from(func.alignment.max(1));
+        cur = cur.next_multiple_of(align);
+        let len = func.buffer.data().len() as u64;
+        offsets.push(cur);
+        ret.push((
+            None,
+            wasmtime_environ::FunctionLoc {
+                start: u32::try_from(cur).unwrap(),
+                length: u32::try_from(len).unwrap(),
+            },
+        ));
+        cur += len;
+    }
+
+    let total_len = usize::try_from(cur).unwrap();
+    let mut text = vec![0u8; total_len];
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(16)
+        .min(funcs.len().max(1));
+    let chunk_funcs = (funcs.len() + n_threads - 1) / n_threads;
+
+    let offsets_ref: &[u64] = &offsets;
+    std::thread::scope(|scope| {
+        let mut remaining_text: &mut [u8] = &mut text;
+        let mut consumed_bytes: usize = 0;
+        let mut start_idx: usize = 0;
+        while start_idx < funcs.len() {
+            let end_idx = (start_idx + chunk_funcs).min(funcs.len());
+            let chunk_end_bytes = if end_idx < funcs.len() {
+                usize::try_from(offsets_ref[end_idx]).unwrap()
+            } else {
+                total_len
+            };
+            let split_len = chunk_end_bytes - consumed_bytes;
+            let (chunk_text, rest) = remaining_text.split_at_mut(split_len);
+            remaining_text = rest;
+            let chunk_base = consumed_bytes as u64;
+            consumed_bytes = chunk_end_bytes;
+            let chunk_slice = &funcs[start_idx..end_idx];
+
+            scope.spawn(move || {
+                for (local_i, (_, _, func)) in chunk_slice.iter().enumerate() {
+                    let func_idx = start_idx + local_i;
+                    let off = offsets_ref[func_idx];
+                    let body = func.buffer.data();
+                    let rel_start = usize::try_from(off - chunk_base).unwrap();
+                    let dst = &mut chunk_text[rel_start..rel_start + body.len()];
+                    dst.copy_from_slice(body);
+                    for r in func.relocations() {
+                        debug_assert!(
+                            matches!(
+                                (r.reloc, r.addend),
+                                (
+                                    cranelift_codegen::binemit::Reloc::X86CallPCRel4
+                                        | cranelift_codegen::binemit::Reloc::X86PCRel4,
+                                    -4
+                                )
+                            ),
+                            "unexpected x64 reloc in fast linker: {:?} addend={}",
+                            r.reloc,
+                            r.addend
+                        );
+                        let target_idx = resolve_reloc(func_idx, r.reloc_target);
+                        let target_off = offsets_ref[target_idx] as i64;
+                        let reloc_off = (off + u64::from(r.offset)) as i64;
+                        let disp = i32::try_from(target_off - reloc_off + r.addend)
+                            .expect("x64 rel32 displacement overflow");
+                        let p = r.offset as usize;
+                        dst[p..p + 4].copy_from_slice(&disp.to_le_bytes());
+                    }
+                }
+            });
+            start_idx = end_idx;
+        }
+    });
+
+    let align = text_align(compiler);
+    obj.section_mut(text_section).set_data(text, align);
+    let text_section_size = obj.append_section_data(text_section, &[], align);
+
+    let mut unwind_info = UnwindInfoBuilder::default();
+    for (i, (_, _, func)) in funcs.iter().enumerate() {
+        if let Some(info) = func.unwind_info() {
+            unwind_info.push(offsets[i], func.buffer.data().len() as u64, info);
+        }
+    }
+    unwind_info.append_section(compiler, obj, text_section_size);
+
+    ret
+}
+
 /// Builder used to create unwind information for a set of functions added to a
 /// text section.
 #[derive(Default)]
