@@ -132,6 +132,7 @@ impl Frame<Prologue> {
 
         // The defined locals have a zero-based offset by default
         // so we need to add the defined locals start to the offset.
+        wasm_locals.reserve(defined_locals.defined_locals.len());
         wasm_locals.extend(defined_locals.defined_locals.iter().map(|l| {
             let slot = LocalSlot::new(l.ty, l.offset + defined_locals_start);
             if needs_stack_map(&slot.ty) {

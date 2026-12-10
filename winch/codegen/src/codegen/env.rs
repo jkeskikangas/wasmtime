@@ -118,12 +118,8 @@ pub struct FuncEnv<'a, 'translation: 'a, 'data: 'translation, P: PtrSize> {
     resolved_tables: HashMap<TableIndex, TableData>,
     /// Track resolved heap information.
     resolved_heaps: HashMap<MemoryIndex, HeapData>,
-    /// A map from [FunctionIndex] to [ABISig], to keep track of the resolved
-    /// function callees.
-    resolved_callees: HashMap<FuncIndex, ABISig>,
-    /// A map from [TypeIndex] to [ABISig], to keep track of the resolved
-    /// indirect function signatures.
-    resolved_sigs: HashMap<TypeIndex, ABISig>,
+    /// A map from [ModuleInternedTypeIndex] to [ABISig] for resolved call signatures.
+    resolved_sigs: smallvec::SmallVec<[(wasmtime_environ::ModuleInternedTypeIndex, ABISig); 8]>,
     /// A map from [GlobalIndex] to [GlobalData].
     resolved_globals: HashMap<GlobalIndex, GlobalData>,
     /// Pointer size represented as a WebAssembly type.
@@ -160,8 +156,7 @@ impl<'a, 'translation, 'data, P: PtrSize> FuncEnv<'a, 'translation, 'data, P> {
             types,
             resolved_tables: HashMap::new(),
             resolved_heaps: HashMap::new(),
-            resolved_callees: HashMap::new(),
-            resolved_sigs: HashMap::new(),
+            resolved_sigs: smallvec::SmallVec::new(),
             resolved_globals: HashMap::new(),
             ptr_type,
             heap_access_spectre_mitigation: isa.flags().enable_heap_access_spectre_mitigation(),
@@ -370,33 +365,20 @@ impl<'a, 'translation, 'data, P: PtrSize> FuncEnv<'a, 'translation, 'data, P> {
     where
         A: ABI,
     {
-        match callee {
-            Callee::Local(idx) | Callee::Import(idx) => {
-                if self.resolved_callees.contains_key(idx) {
-                    Ok(self.resolved_callees.get(idx).unwrap())
-                } else {
-                    let sig_index = self.translation.module.functions[*idx]
-                        .signature
-                        .unwrap_module_type_index();
-                    let ty = self.types[sig_index].unwrap_func();
-                    let sig = wasm_sig::<A>(ty)?;
-                    self.resolved_callees.insert(*idx, sig);
-                    Ok(self.resolved_callees.get(idx).unwrap())
-                }
-            }
-            Callee::FuncRef(idx) => {
-                if self.resolved_sigs.contains_key(idx) {
-                    Ok(self.resolved_sigs.get(idx).unwrap())
-                } else {
-                    let sig_index = self.translation.module.types[*idx].unwrap_module_type_index();
-                    let ty = self.types[sig_index].unwrap_func();
-                    let sig = wasm_sig::<A>(ty)?;
-                    self.resolved_sigs.insert(*idx, sig);
-                    Ok(self.resolved_sigs.get(idx).unwrap())
-                }
-            }
-            Callee::Builtin(b) | Callee::BuiltinWithDifferentVmctx(b, _) => Ok(b.sig()),
+        let sig_index = match callee {
+            Callee::Local(idx) | Callee::Import(idx) => self.translation.module.functions[*idx]
+                .signature
+                .unwrap_module_type_index(),
+            Callee::FuncRef(idx) => self.translation.module.types[*idx].unwrap_module_type_index(),
+            Callee::Builtin(b) | Callee::BuiltinWithDifferentVmctx(b, _) => return Ok(b.sig()),
+        };
+        if let Some(pos) = self.resolved_sigs.iter().position(|(k, _)| *k == sig_index) {
+            return Ok(&self.resolved_sigs[pos].1);
         }
+        let ty = self.types[sig_index].unwrap_func();
+        let sig = wasm_sig::<A>(ty)?;
+        self.resolved_sigs.push((sig_index, sig));
+        Ok(&self.resolved_sigs.last().unwrap().1)
     }
 
     /// Creates a name to reference the `builtin` provided.

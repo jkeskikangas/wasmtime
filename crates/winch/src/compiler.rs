@@ -2,7 +2,9 @@ use cranelift_codegen::isa::unwind::UnwindInfoKind;
 use object::write::{Object, SymbolId};
 use std::any::Any;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::mem;
+use std::sync::{Arc, RwLock};
 use wasmparser::FuncValidatorAllocations;
 use wasmtime_cranelift::CompiledFunction;
 use wasmtime_environ::component::ComponentTranslation;
@@ -32,7 +34,7 @@ impl Compiler {
     ) -> Self {
         Self {
             isa,
-            trampolines: NoInlineCompiler(trampolines),
+            trampolines: NoInlineCompiler::new(trampolines, tunables.clone()),
             tunables,
         }
     }
@@ -223,9 +225,28 @@ impl wasmtime_environ::Compiler for Compiler {
     }
 }
 
+type TrampolineSigKey = (
+    Vec<wasmtime_environ::WasmValType>,
+    Vec<wasmtime_environ::WasmValType>,
+);
+
 /// A wrapper around another `Compiler` implementation that may or may not be an
 /// inlining compiler and turns it into a non-inlining compiler.
-struct NoInlineCompiler(Box<dyn wasmtime_environ::Compiler>);
+struct NoInlineCompiler {
+    inner: Box<dyn wasmtime_environ::Compiler>,
+    tunables: Tunables,
+    array_to_wasm_cache: RwLock<HashMap<TrampolineSigKey, Arc<CompiledFunction>>>,
+}
+
+impl NoInlineCompiler {
+    fn new(inner: Box<dyn wasmtime_environ::Compiler>, tunables: Tunables) -> Self {
+        Self {
+            inner,
+            tunables,
+            array_to_wasm_cache: RwLock::new(HashMap::new()),
+        }
+    }
+}
 
 impl wasmtime_environ::Compiler for NoInlineCompiler {
     fn inlining_compiler(&self) -> Option<&dyn wasmtime_environ::InliningCompiler> {
@@ -242,10 +263,10 @@ impl wasmtime_environ::Compiler for NoInlineCompiler {
         symbol: &str,
     ) -> Result<CompiledFunctionBody, CompileError> {
         let input = data.body.clone();
-        let mut body = self
-            .0
-            .compile_function(translation, key, data, types, component, symbol)?;
-        if let Some(c) = self.0.inlining_compiler() {
+        let mut body =
+            self.inner
+                .compile_function(translation, key, data, types, component, symbol)?;
+        if let Some(c) = self.inner.inlining_compiler() {
             c.finish_compiling(&mut body, Some(input), symbol)
                 .map_err(|e| CompileError::Codegen(e.to_string()))?;
         }
@@ -259,10 +280,52 @@ impl wasmtime_environ::Compiler for NoInlineCompiler {
         types: &ModuleTypesBuilder,
         symbol: &str,
     ) -> Result<CompiledFunctionBody, CompileError> {
-        let mut body = self.0.compile_trampoline(translation, key, types, symbol)?;
-        if let Some(c) = self.0.inlining_compiler() {
+        let cache_info = match key {
+            FuncKey::ArrayToWasmTrampoline(module_index, def_func_index)
+                if !self.tunables.debug_guest
+                    && !self.tunables.debug_native
+                    && self.tunables.rr.is_none() =>
+            {
+                let tr = translation.unwrap();
+                let func_index = tr.module.func_index(def_func_index);
+                let sig = tr.module.functions[func_index]
+                    .signature
+                    .unwrap_module_type_index();
+                let func_ty = types[sig].unwrap_func();
+                let sig_key = (func_ty.params().to_vec(), func_ty.results().to_vec());
+                let callee_key = FuncKey::DefinedWasmFunction(module_index, def_func_index);
+                Some((sig_key, callee_key))
+            }
+            _ => None,
+        };
+        if let Some((ref sig_key, callee_key)) = cache_info {
+            if let Some(template) = self
+                .array_to_wasm_cache
+                .read()
+                .unwrap()
+                .get(sig_key)
+                .cloned()
+            {
+                return Ok(CompiledFunctionBody {
+                    code: box_dyn_any_compiled_function(template.clone_retargeted(callee_key)),
+                    needs_gc_heap: false,
+                });
+            }
+        }
+        let mut body = self
+            .inner
+            .compile_trampoline(translation, key, types, symbol)?;
+        if let Some(c) = self.inner.inlining_compiler() {
             c.finish_compiling(&mut body, None, symbol)
                 .map_err(|e| CompileError::Codegen(e.to_string()))?;
+        }
+        if let Some((sig_key, callee_key)) = cache_info {
+            if let Some(compiled) = body.code.downcast_ref::<CompiledFunction>() {
+                let mut cache = self.array_to_wasm_cache.write().unwrap();
+                cache
+                    .entry(sig_key)
+                    .or_insert_with(|| Arc::new(compiled.clone_retargeted(callee_key)));
+            }
         }
         Ok(body)
     }
@@ -271,7 +334,7 @@ impl wasmtime_environ::Compiler for NoInlineCompiler {
         &'a self,
         func: &'a dyn Any,
     ) -> Box<dyn Iterator<Item = FuncKey> + 'a> {
-        self.0.compiled_function_relocation_targets(func)
+        self.inner.compiled_function_relocation_targets(func)
     }
 
     fn append_code(
@@ -280,23 +343,23 @@ impl wasmtime_environ::Compiler for NoInlineCompiler {
         funcs: &[(String, FuncKey, Box<dyn Any + Send + Sync>)],
         resolve_reloc: &(dyn Fn(usize, FuncKey) -> usize + Sync),
     ) -> Result<Vec<(Option<SymbolId>, FunctionLoc)>> {
-        self.0.append_code(obj, funcs, resolve_reloc)
+        self.inner.append_code(obj, funcs, resolve_reloc)
     }
 
     fn triple(&self) -> &target_lexicon::Triple {
-        self.0.triple()
+        self.inner.triple()
     }
 
     fn flags(&self) -> Vec<(&'static str, wasmtime_environ::FlagValue<'static>)> {
-        self.0.flags()
+        self.inner.flags()
     }
 
     fn isa_flags(&self) -> Vec<(&'static str, wasmtime_environ::FlagValue<'static>)> {
-        self.0.isa_flags()
+        self.inner.isa_flags()
     }
 
     fn is_branch_protection_enabled(&self) -> bool {
-        self.0.is_branch_protection_enabled()
+        self.inner.is_branch_protection_enabled()
     }
 
     fn component_compiler(&self) -> &dyn wasmtime_environ::component::ComponentCompiler {
@@ -314,12 +377,13 @@ impl wasmtime_environ::Compiler for NoInlineCompiler {
         dwarf_package_bytes: Option<&'a [u8]>,
         tunables: &'a Tunables,
     ) -> Result<()> {
-        self.0
+        self.inner
             .append_dwarf(obj, translations, get_func, dwarf_package_bytes, tunables)
     }
 
     fn release_caches(&self) {
-        self.0.release_caches();
+        self.array_to_wasm_cache.write().unwrap().clear();
+        self.inner.release_caches();
     }
 }
 
@@ -334,10 +398,10 @@ impl wasmtime_environ::component::ComponentCompiler for NoInlineCompiler {
         symbol: &str,
     ) -> Result<CompiledFunctionBody> {
         let mut body = self
-            .0
+            .inner
             .component_compiler()
             .compile_component_trampoline(component, types, key, abi, tunables, symbol)?;
-        if let Some(c) = self.0.inlining_compiler() {
+        if let Some(c) = self.inner.inlining_compiler() {
             c.finish_compiling(&mut body, None, symbol)
                 .map_err(|e| CompileError::Codegen(e.to_string()))?;
         }
@@ -354,10 +418,10 @@ impl wasmtime_environ::component::ComponentCompiler for NoInlineCompiler {
         symbol: &str,
     ) -> Result<CompiledFunctionBody> {
         let mut body = self
-            .0
+            .inner
             .component_compiler()
             .compile_intrinsic(tunables, component, types, intrinsic, abi, symbol)?;
-        if let Some(c) = self.0.inlining_compiler() {
+        if let Some(c) = self.inner.inlining_compiler() {
             c.finish_compiling(&mut body, None, symbol)
                 .map_err(|e| CompileError::Codegen(e.to_string()))?;
         }
