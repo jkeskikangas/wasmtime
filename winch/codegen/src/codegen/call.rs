@@ -673,6 +673,19 @@ impl FnCall {
         // In the case of [Callee], there's no need to set the [RetArea] of the
         // signature, as it's only used here to push abi results.
         context.push_abi_results(&sig.results, masm, |_, _, _| calculated_ret_area)?;
+        // Guarantee that any `i32` register return is zero-extended to 64 bits
+        // so subsequent 32-bit linear-memory SIB indexing can omit redundant
+        // `mov r32, r32` zero-extensions.
+        for op in sig.results.operands() {
+            if let ABIOperand::Reg {
+                reg,
+                ty: wasmtime_environ::WasmValType::I32,
+                ..
+            } = *op
+            {
+                masm.mov(writable!(reg), reg.into(), OperandSize::S32)?;
+            }
+        }
         // Reload the [VMContext] pointer into the corresponding pinned
         // register. Winch currently doesn't have any callee-saved registers in
         // the default ABI. So the callee might clobber the designated pinned

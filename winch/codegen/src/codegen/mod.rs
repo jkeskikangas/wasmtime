@@ -1778,20 +1778,27 @@ where
                                 .address_at_reg_indexed(vmctx!(M), vmctx!(M), 0)
                                 .is_some()
                         {
-                            let idx_zext_known = matches!(
-                                self.context.stack.peek(),
-                                Some(Val::Local(_) | Val::Memory(_))
-                            );
-                            let index = self.context.pop_to_reg(self.masm, None)?;
-                            if !idx_zext_known {
-                                self.masm.mov(
-                                    writable!(index.reg),
-                                    index.reg.into(),
-                                    OperandSize::S32,
-                                )?;
-                            }
+                            let pinned_idx = match self.context.stack.peek().copied() {
+                                Some(Val::Local(local)) => {
+                                    self.context.frame.pinned_reg(local.index)
+                                }
+                                _ => None,
+                            };
+                            let (idx_reg, idx_owned) = if let Some(pinned) = pinned_idx {
+                                self.context.stack.pop();
+                                (pinned, false)
+                            } else {
+                                let index = self.context.pop_to_reg(self.masm, None)?;
+                                (index.reg, true)
+                            };
                             let dst = match target_type {
-                                WasmValType::I32 | WasmValType::I64 => index.reg,
+                                WasmValType::I32 | WasmValType::I64 => {
+                                    if idx_owned {
+                                        idx_reg
+                                    } else {
+                                        self.context.any_gpr(self.masm)?
+                                    }
+                                }
                                 WasmValType::F32 | WasmValType::F64 => {
                                     self.context.any_fpr(self.masm)?
                                 }
@@ -1803,20 +1810,20 @@ where
                             if let Some(base_reg) = cached_base {
                                 let src = self
                                     .masm
-                                    .address_at_reg_indexed(base_reg, index.reg, disp)
+                                    .address_at_reg_indexed(base_reg, idx_reg, disp)
                                     .unwrap();
                                 self.masm.wasm_load(src, writable!(dst), kind)?;
                             } else {
                                 self.masm.with_scratch::<IntScratch, _>(|masm, scratch| {
                                     load_heap_base_into(masm, &heap, scratch.inner())?;
                                     let src = masm
-                                        .address_at_reg_indexed(scratch.inner(), index.reg, disp)
+                                        .address_at_reg_indexed(scratch.inner(), idx_reg, disp)
                                         .unwrap();
                                     masm.wasm_load(src, writable!(dst), kind)
                                 })?;
                             }
-                            if dst != index.reg {
-                                self.context.free_reg(index.reg);
+                            if idx_owned && dst != idx_reg {
+                                self.context.free_reg(idx_reg);
                             }
                             self.context
                                 .stack
@@ -2028,24 +2035,25 @@ where
                                 } else {
                                     Some(self.context.pop_to_reg(self.masm, None)?)
                                 };
-                                let idx_zext_known = matches!(
-                                    self.context.stack.peek(),
-                                    Some(Val::Local(_) | Val::Memory(_))
-                                );
-                                let index = self.context.pop_to_reg(self.masm, None)?;
-                                if !idx_zext_known {
-                                    self.masm.mov(
-                                        writable!(index.reg),
-                                        index.reg.into(),
-                                        OperandSize::S32,
-                                    )?;
-                                }
+                                let pinned_idx = match self.context.stack.peek().copied() {
+                                    Some(Val::Local(local)) => {
+                                        self.context.frame.pinned_reg(local.index)
+                                    }
+                                    _ => None,
+                                };
+                                let (idx_reg, idx_owned) = if let Some(pinned) = pinned_idx {
+                                    self.context.stack.pop();
+                                    (pinned, false)
+                                } else {
+                                    let index = self.context.pop_to_reg(self.masm, None)?;
+                                    (index.reg, true)
+                                };
                                 let mut emitted_imm = false;
                                 if let Some(imm) = imm_src {
                                     if let Some(base_reg) = cached_base {
                                         let dst = self
                                             .masm
-                                            .address_at_reg_indexed(base_reg, index.reg, disp)
+                                            .address_at_reg_indexed(base_reg, idx_reg, disp)
                                             .unwrap();
                                         emitted_imm = self.masm.wasm_store_imm(imm, dst, size)?;
                                     } else {
@@ -2055,7 +2063,7 @@ where
                                                 let dst = masm
                                                     .address_at_reg_indexed(
                                                         scratch.inner(),
-                                                        index.reg,
+                                                        idx_reg,
                                                         disp,
                                                     )
                                                     .unwrap();
@@ -2078,7 +2086,7 @@ where
                                     if let Some(base_reg) = cached_base {
                                         let dst = self
                                             .masm
-                                            .address_at_reg_indexed(base_reg, index.reg, disp)
+                                            .address_at_reg_indexed(base_reg, idx_reg, disp)
                                             .unwrap();
                                         self.masm.wasm_store(src_reg.reg, dst, kind)?;
                                     } else {
@@ -2088,7 +2096,7 @@ where
                                                 let dst = masm
                                                     .address_at_reg_indexed(
                                                         scratch.inner(),
-                                                        index.reg,
+                                                        idx_reg,
                                                         disp,
                                                     )
                                                     .unwrap();
@@ -2101,7 +2109,9 @@ where
                                         self.context.local_cache.set_const(src_reg.reg, bits, ty);
                                     }
                                 }
-                                self.context.free_reg(index);
+                                if idx_owned {
+                                    self.context.free_reg(idx_reg);
+                                }
                                 return Ok(());
                             }
                         }

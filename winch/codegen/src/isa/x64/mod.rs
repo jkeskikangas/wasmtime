@@ -138,6 +138,8 @@ impl TargetIsa for X64 {
         let (mem0_base_reg, pinned, local_get_counts, zero_init_locals) = select_pinned_regs(
             &frame,
             body.clone(),
+            translation,
+            types,
             &[regs::rbx(), regs::r12(), regs::r13(), regs::r15()],
             &[regs::xmm11(), regs::xmm12(), regs::xmm13(), regs::xmm14()],
             can_cache_mem0,
@@ -213,6 +215,8 @@ impl TargetIsa for X64 {
 fn select_pinned_regs(
     frame: &Frame<crate::codegen::Prologue>,
     body: BinaryReader<'_>,
+    translation: &ModuleTranslation<'_>,
+    types: &ModuleTypesBuilder,
     candidate_gprs: &[Reg],
     candidate_fprs: &[Reg],
     can_cache_mem0: bool,
@@ -268,7 +272,9 @@ fn select_pinned_regs(
     let has_call = false;
     let has_call_indirect = false;
 
-    struct PreScan {
+    struct PreScan<'t> {
+        translation: &'t ModuleTranslation<'t>,
+        types: &'t ModuleTypesBuilder,
         scores: SmallVec<[u32; 32]>,
         get_counts: SmallVec<[u8; 64]>,
         assigned_depth: SmallVec<[u16; 64]>,
@@ -282,11 +288,12 @@ fn select_pinned_regs(
         mem0_weight: u32,
         has_call: bool,
         has_call_indirect: bool,
+        max_indirect_gpr_args: usize,
         can_cache_mem0: bool,
         aborted: bool,
     }
 
-    impl PreScan {
+    impl<'t> PreScan<'t> {
         #[inline(always)]
         fn weight(&self) -> u32 {
             1u32 << self.loop_depth.min(4)
@@ -422,32 +429,64 @@ fn select_pinned_regs(
         (I64Store8 $visit:ident $arg:ident : $argty:ty) => { #[inline(always)] fn $visit(&mut self, m: $argty) { self.record_mem(m); } };
         (I64Store16 $visit:ident $arg:ident : $argty:ty) => { #[inline(always)] fn $visit(&mut self, m: $argty) { self.record_mem(m); } };
         (I64Store32 $visit:ident $arg:ident : $argty:ty) => { #[inline(always)] fn $visit(&mut self, m: $argty) { self.record_mem(m); } };
-        (CallIndirect $visit:ident $($arg:ident : $argty:ty)*) => {
+        (CallIndirect $visit:ident $t_idx:ident : $t_ty:ty, $tbl_idx:ident : $tbl_ty:ty) => {
             #[inline(always)]
-            fn $visit(&mut self $(, _: $argty)*) {
+            fn $visit(&mut self, type_index: $t_ty, _: $tbl_ty) {
                 self.has_call_indirect = true;
                 self.call_weight = self.call_weight.saturating_add(self.weight());
+                if let Some(sig) = self
+                    .translation
+                    .module
+                    .types
+                    .get(wasmtime_environ::TypeIndex::from_u32(type_index))
+                {
+                    let ty = self.types[sig.unwrap_module_type_index()].unwrap_func();
+                    let gpr_args = ty
+                        .params()
+                        .iter()
+                        .filter(|t| !matches!(t, WasmValType::F32 | WasmValType::F64 | WasmValType::V128))
+                        .count();
+                    if gpr_args > self.max_indirect_gpr_args {
+                        self.max_indirect_gpr_args = gpr_args;
+                    }
+                }
             }
         };
-        (ReturnCallIndirect $visit:ident $($arg:ident : $argty:ty)*) => {
+        (ReturnCallIndirect $visit:ident $t_idx:ident : $t_ty:ty, $tbl_idx:ident : $tbl_ty:ty) => {
             #[inline(always)]
-            fn $visit(&mut self $(, _: $argty)*) {
+            fn $visit(&mut self, type_index: $t_ty, _: $tbl_ty) {
                 self.has_call_indirect = true;
                 self.call_weight = self.call_weight.saturating_add(self.weight());
+                if let Some(sig) = self
+                    .translation
+                    .module
+                    .types
+                    .get(wasmtime_environ::TypeIndex::from_u32(type_index))
+                {
+                    let ty = self.types[sig.unwrap_module_type_index()].unwrap_func();
+                    let gpr_args = ty
+                        .params()
+                        .iter()
+                        .filter(|t| !matches!(t, WasmValType::F32 | WasmValType::F64 | WasmValType::V128))
+                        .count();
+                    if gpr_args > self.max_indirect_gpr_args {
+                        self.max_indirect_gpr_args = gpr_args;
+                    }
+                }
             }
         };
-        (Call $visit:ident $($arg:ident : $argty:ty)*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
-        (ReturnCall $visit:ident $($arg:ident : $argty:ty)*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
-        (MemoryGrow $visit:ident $($arg:ident : $argty:ty)*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
-        (TableGrow $visit:ident $($arg:ident : $argty:ty)*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
-        (TableGet $visit:ident $($arg:ident : $argty:ty)*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
-        (MemoryCopy $visit:ident $($arg:ident : $argty:ty)*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
-        (MemoryFill $visit:ident $($arg:ident : $argty:ty)*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
-        (MemoryInit $visit:ident $($arg:ident : $argty:ty)*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
-        (TableCopy $visit:ident $($arg:ident : $argty:ty)*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
-        (TableFill $visit:ident $($arg:ident : $argty:ty)*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
-        (TableInit $visit:ident $($arg:ident : $argty:ty)*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
-        ($other:ident $visit:ident $($arg:ident : $argty:ty)*) => {
+        (Call $visit:ident $($arg:ident : $argty:ty),*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
+        (ReturnCall $visit:ident $($arg:ident : $argty:ty),*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
+        (MemoryGrow $visit:ident $($arg:ident : $argty:ty),*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
+        (TableGrow $visit:ident $($arg:ident : $argty:ty),*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
+        (TableGet $visit:ident $($arg:ident : $argty:ty),*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
+        (MemoryCopy $visit:ident $($arg:ident : $argty:ty),*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
+        (MemoryFill $visit:ident $($arg:ident : $argty:ty),*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
+        (MemoryInit $visit:ident $($arg:ident : $argty:ty),*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
+        (TableCopy $visit:ident $($arg:ident : $argty:ty),*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
+        (TableFill $visit:ident $($arg:ident : $argty:ty),*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
+        (TableInit $visit:ident $($arg:ident : $argty:ty),*) => { #[inline(always)] fn $visit(&mut self $(, _: $argty)*) { self.record_call(); } };
+        ($other:ident $visit:ident $($arg:ident : $argty:ty),*) => {
             #[inline(always)]
             fn $visit(&mut self $(, _: $argty)*) {}
         };
@@ -455,11 +494,11 @@ fn select_pinned_regs(
 
     macro_rules! impl_prescan_visit {
         ($( @$proposal:ident $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident $ann:tt)*) => {
-            $(prescan_visit_op!($op $visit $($($arg: $argty)*)?);)*
+            $(prescan_visit_op!($op $visit $($($arg: $argty),*)?);)*
         };
     }
 
-    impl<'a> wasmparser::VisitOperator<'a> for PreScan {
+    impl<'a, 't> wasmparser::VisitOperator<'a> for PreScan<'t> {
         type Output = ();
         fn simd_visitor(
             &mut self,
@@ -469,11 +508,13 @@ fn select_pinned_regs(
         wasmparser::for_each_visit_operator!(impl_prescan_visit);
     }
 
-    impl<'a> wasmparser::VisitSimdOperator<'a> for PreScan {
+    impl<'a, 't> wasmparser::VisitSimdOperator<'a> for PreScan<'t> {
         wasmparser::for_each_visit_simd_operator!(impl_prescan_visit);
     }
 
     let mut scan = PreScan {
+        translation,
+        types,
         scores,
         get_counts,
         assigned_depth,
@@ -487,6 +528,7 @@ fn select_pinned_regs(
         mem0_weight,
         has_call,
         has_call_indirect,
+        max_indirect_gpr_args: 0,
         can_cache_mem0,
         aborted: false,
     };
@@ -506,16 +548,17 @@ fn select_pinned_regs(
         mem0_weight,
         has_call,
         has_call_indirect,
+        max_indirect_gpr_args,
         ..
     } = scan;
 
     // Reserve enough allocatable GPRs for worst-case call lowering:
-    // - `lower_funcref` needs up to 10 GPRs (6 arg regs + rax + 3 temps) -> max 2 pinned.
-    // - `lower_import` needs up to 9 GPRs (6 arg regs + rax + 2 temps) -> max 3 pinned.
+    // - `lower_funcref` with >4 GPR args needs up to 10 GPRs -> max 2 pinned.
+    // - `lower_import` or `lower_funcref` (<=4 GPR args) needs up to 9 -> max 3 pinned.
     // - Leaf functions need at most 8 GPRs -> max 4 pinned.
-    let mut max_pinned_gpr = if has_call_indirect {
+    let mut max_pinned_gpr = if has_call_indirect && max_indirect_gpr_args > 4 {
         2
-    } else if has_call {
+    } else if has_call || has_call_indirect {
         3
     } else {
         4
